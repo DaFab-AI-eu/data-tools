@@ -115,6 +115,7 @@ Retention provides capacity- and usage-driven lifecycle control for the DASI sto
 
 - `min_free_percent`: optional; retention acts only when free disk space is below this, and wipes until it is met again. 0 or omitted disables retention
 - `min_idle_days`: optional, default 30; databases read or written within this many days are never wiped. 0 removes the floor
+- `min_idle_hours`: optional; the same floor in hours, which replaces `min_idle_days` when set, for a store that fills within days
 - `delete_size_gb`: optional; a run stops once this many GiB have been wiped in total. Omit for no limit
 
 The workflow:
@@ -122,7 +123,7 @@ The workflow:
 1. **Store validation**: Confirm that the store root exists
 2. **Threshold check**: Report disk usage; stop when free space is already at or above `min_free_percent`
 3. **Access scan**: Read each database's last read and write times with `fdb-last-access --all --json`
-4. **Selection**: Drop databases accessed within `min_idle_days` and databases with no recorded access, then choose the least recently used (the later of last read and last write), sizing each with `fdb-stats`, until the free-space target is met or `delete_size_gb` is reached, whichever comes first
+4. **Selection**: Drop databases accessed within `min_idle_days` (or `min_idle_hours`) and databases with no recorded access, then choose the least recently used (the later of last read and last write), sizing each with `fdb-stats`, until the free-space target is met or `delete_size_gb` is reached, whichever comes first
 5. **Dry-run inspection**: Report each selected database, its size, its idle time and the projected free space without modifying anything
 6. **Confirmed deletion**: Wipe the selected databases through DASI only when `--do-it=true` is supplied
 
@@ -150,7 +151,7 @@ Exit codes:
 
 #### Operational Considerations
 
-Retention is designed to run as a **blocking scheduled task**, a maintenance window with no ingest or stage activity, because the access times are read before the wipes and a read in between would not be seen. FDB only allows a database's owner to wipe it, so retention must run as the same user as ingest. FDB updates a timestamp at most once an hour within one process (`FDB_ACCESS_TIMESTAMP_GRANULARITY`), which is immaterial at the scale of `min_idle_days`.
+Retention is designed to run as a **blocking scheduled task**, a maintenance window with no ingest or stage activity, because the access times are read before the wipes and a read in between would not be seen. FDB only allows a database's owner to wipe it, so retention must run as the same user as ingest. FDB updates a timestamp at most once an hour within one process (`FDB_ACCESS_TIMESTAMP_GRANULARITY`), which is immaterial at the scale of `min_idle_days`. In hours it is not: a process that lives longer than an hour records its reads of a database at most hourly, so keep `min_idle_hours` above 1 or lower the granularity.
 
 ---
 

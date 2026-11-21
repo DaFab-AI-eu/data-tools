@@ -6,6 +6,7 @@ acquired in one month: for Sentinel-2, in one tile.
 Does nothing unless free disk space is below min_free_percent (default 0: disabled). It
 then wipes databases, longest idle first, until their sizes add up to the target.
     min_idle_days (default 30): never wipe databases read or written this recently
+    min_idle_hours (optional): the same in hours; when set, it replaces min_idle_days
     delete_size_gb (default unlimited): stop a run once this much has been wiped
 Access times and sizes come from FDB. Databases with no recorded access are never wiped.
 
@@ -40,7 +41,7 @@ logger = logging.getLogger(__name__)
 GIB = 1024**3
 SECONDS_PER_DAY = 86400
 EXIT_TARGET_OUT_OF_REACH = 3
-DEFAULT_POLICY = {"min_free_percent": 0, "min_idle_days": 30, "delete_size_gb": math.inf}
+DEFAULT_POLICY = {"min_free_percent": 0, "min_idle_days": 30, "min_idle_hours": None, "delete_size_gb": math.inf}
 
 __copyright__ = "Copyright 2025, ECMWF"
 __license__ = "Apache License Version 2.0"
@@ -94,6 +95,13 @@ def _full_date_key(key: dict[str, str]) -> dict[str, str]:
     return {**key, "takedate": f"{month[:4]}-{month[4:]}-00"}
 
 
+def _older_than(policy: dict) -> str:
+    """fdb-last-access's --older-than in whole seconds: min_idle_hours when it is set, otherwise min_idle_days."""
+    hours = policy["min_idle_hours"]
+    seconds = hours * 3600 if hours is not None else policy["min_idle_days"] * SECONDS_PER_DAY
+    return f"{round(seconds)}s"
+
+
 def _run_retention(root: Path, dasi_config: Path, policy: dict[str, float], do_it: bool) -> None:
     usage = shutil.disk_usage(root)
     target_free = usage.total * policy["min_free_percent"] / 100
@@ -112,7 +120,7 @@ def _run_retention(root: Path, dasi_config: Path, policy: dict[str, float], do_i
 
     idle = json.loads(
         subprocess.check_output(
-            ["fdb-last-access", f"--config={dasi_config}", "--all", "--json", f"--older-than={policy['min_idle_days']}d"]
+            ["fdb-last-access", f"--config={dasi_config}", "--all", "--json", f"--older-than={_older_than(policy)}"]
         )
     )
     dasi = Dasi(str(dasi_config))
@@ -128,11 +136,11 @@ def _run_retention(root: Path, dasi_config: Path, policy: dict[str, float], do_i
         [total] = re.findall(r"^Total size\s*: ([\d,]+)", stats, re.MULTILINE)
         size = int(total.replace(",", ""))
         logger.info(
-            "%s: %s [%.1f GiB, idle %d days]",
+            "%s: %s [%.1f GiB, idle %.1f days]",
             "Wiping" if do_it else "Would wipe",
             ":".join(database["key"].values()),
             size / GIB,
-            database["age"] // SECONDS_PER_DAY,
+            database["age"] / SECONDS_PER_DAY,
         )
         if do_it:
             for element in dasi.wipe({k: [v] for k, v in key.items()}, doit=True):
