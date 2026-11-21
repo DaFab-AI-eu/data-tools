@@ -19,9 +19,13 @@ With --queue-dir, the ingestion queue's folder (one <product ID>.json per queued
 writers' <database>.database.lock folders), the cap runs beside ingestion and staging instead of in
 a maintenance window: it passes over a database that is locked or that a queued request names, and
 wipes one only after taking its lock and reading its last use and the queue again.
+When the store would stay above refuse_above_percent of its cap (default 95), the databases of
+queued requests go too, longest idle first, until it is back below that mark, since a request
+leaves the queue only once ingested.
 
 Exits 3 if free space would still be below the target, or the store above evict_to_percent of its
-cap, after wiping every idle database.
+cap, after wiping every idle database. Exits 75 while the store stays above refuse_above_percent of
+its cap, so that writers can wait.
 
 --clear-all wipes everything under the store root, ignoring the policy. Without
 --do-it=true every mode is a dry run.
@@ -55,6 +59,7 @@ logger = logging.getLogger(__name__)
 GIB = 1024**3
 SECONDS_PER_DAY = 86400
 EXIT_TARGET_OUT_OF_REACH = 3
+EXIT_STORE_FULL = 75
 DEFAULT_POLICY = {
     "min_free_percent": 0,
     "min_idle_days": 30,
@@ -63,6 +68,7 @@ DEFAULT_POLICY = {
     "cap_gb": None,
     "evict_above_percent": 85,
     "evict_to_percent": 70,
+    "refuse_above_percent": 95,
 }
 
 __copyright__ = "Copyright 2025, ECMWF"
@@ -243,8 +249,10 @@ def _wipe_unless_in_use(
     policy: dict,
     queue_dir: Path,
     description: str,
+    spare_queued: bool = True,
 ) -> bool:
-    """Wipe a database under its writers' lock, unless it is locked, or was used or queued since the scan.
+    """Wipe a database under its writers' lock, unless it is locked, or was used (or, with spare_queued, queued)
+    since the scan.
 
     Returns whether the database is gone: wiped here, or by another run since the scan.
     """
@@ -259,7 +267,7 @@ def _wipe_unless_in_use(
         if not path.is_dir():
             logger.info("Gone since the scan: %s", path.name)
             return True
-        if path.name in _queued_databases(queue_dir, warn=False):
+        if spare_queued and path.name in _queued_databases(queue_dir, warn=False):
             logger.info("Kept, queued since the scan: %s", path.name)
             return False
         if not _still_idle(dasi_config, database, policy):
@@ -273,8 +281,14 @@ def _wipe_unless_in_use(
 
 
 def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool, queue_dir: Path | None = None) -> None:
-    if not policy["cap_gb"] > 0 or not 0 < policy["evict_to_percent"] < policy["evict_above_percent"] <= 100:
-        raise SystemExit("Invalid cap: cap_gb must be above 0, and 0 < evict_to_percent < evict_above_percent <= 100")
+    if not (
+        policy["cap_gb"] > 0
+        and 0 < policy["evict_to_percent"] < policy["evict_above_percent"] <= policy["refuse_above_percent"] <= 100
+    ):
+        raise SystemExit(
+            "Invalid cap: cap_gb must be above 0, and "
+            "0 < evict_to_percent < evict_above_percent <= refuse_above_percent <= 100"
+        )
     cap = policy["cap_gb"] * GIB
     used = _dir_size(root)
     logger.info("Store: %.1f of its %.1f GiB cap (%.1f%%)", used / GIB, cap / GIB, used / cap * 100)
@@ -283,33 +297,54 @@ def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool, queue_dir
         return
 
     target = cap * policy["evict_to_percent"] / 100
-    queued = _queued_databases(queue_dir) if queue_dir is not None else set()
+    refuse = cap * policy["refuse_above_percent"] / 100
     dasi = Dasi(str(dasi_config))
-    for database in _idle_databases(dasi_config, policy):
-        if used <= target:
-            break
-        path = Path(database["location"])
-        if path.name in queued:
-            logger.info("Kept, queued: %s", path.name)
-            continue
-        if queue_dir is not None and (queue_dir / f"{path.name}.database.lock").is_dir():
-            logger.info("Kept, locked: %s", path.name)
-            continue
-        size = _dir_size(path)
-        description = f"{path.name} [{size / GIB:.1f} GiB, idle {database['age'] / 3600:.1f} h]"
-        if not do_it:
-            logger.info("Would wipe: %s", description)
-            used -= size
-        elif queue_dir is None:
-            logger.info("Wiping: %s", description)
-            _wipe(dasi, database)
-            used = _dir_size(root)  # measured again, so that the stop counts what the wipe actually freed
-        elif _wipe_unless_in_use(dasi, dasi_config, database, policy, queue_dir, description):
-            used = _dir_size(root)
+    wiped = set()
+
+    def wipe_down_to(mark: float, spare_queued: bool) -> None:
+        nonlocal used
+        queued = _queued_databases(queue_dir) if queue_dir is not None and spare_queued else set()
+        for database in _idle_databases(dasi_config, policy):
+            if used <= mark:
+                break
+            path = Path(database["location"])
+            if path.name in wiped:
+                continue
+            if path.name in queued:
+                logger.info("Kept, queued: %s", path.name)
+                continue
+            if queue_dir is not None and (queue_dir / f"{path.name}.database.lock").is_dir():
+                logger.info("Kept, locked: %s", path.name)
+                continue
+            size = _dir_size(path)
+            description = f"{path.name} [{size / GIB:.1f} GiB, idle {database['age'] / 3600:.1f} h]"
+            if not do_it:
+                logger.info("Would wipe: %s", description)
+                used -= size
+            elif queue_dir is None:
+                logger.info("Wiping: %s", description)
+                _wipe(dasi, database)
+                used = _dir_size(root)  # measured again, so that the stop counts what the wipe actually freed
+            elif _wipe_unless_in_use(dasi, dasi_config, database, policy, queue_dir, description, spare_queued):
+                used = _dir_size(root)
+            else:
+                continue
+            wiped.add(path.name)
+
+    wipe_down_to(target, spare_queued=True)
+    if used > refuse and queue_dir is not None:
+        # A request leaves the queue only once ingested, which cannot happen while writes are refused
+        logger.warning(
+            "Store above %s%% of its cap: wiping databases of queued requests too", policy["refuse_above_percent"]
+        )
+        wipe_down_to(refuse, spare_queued=False)
 
     logger.info("Store now %.1f GiB (%.1f%% of its cap)", used / GIB, used / cap * 100)
     if not do_it:
         logger.info("Dry run: pass --do-it=true to wipe these databases.")
+    if used > refuse:
+        logger.warning("Store still above %s%% of its cap: refusing writes.", policy["refuse_above_percent"])
+        sys.exit(EXIT_STORE_FULL)
     if used > target:
         logger.error(
             "The databases that may go are gone; the store stays above %s%% of its cap.", policy["evict_to_percent"]

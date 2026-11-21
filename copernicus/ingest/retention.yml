@@ -9,3 +9,4 @@ delete_size_gb: 5        # default unlimited: stop a run once this many GiB have
 # cap_gb: 1024           # optional: keep the store's own size under this cap instead of watching free space
 # evict_above_percent: 85  # with cap_gb: wipe above this share of the cap,
 # evict_to_percent: 70     # down to this share
+# refuse_above_percent: 95 # with cap_gb: exit 75 while the store stays above this share, so writers can wait

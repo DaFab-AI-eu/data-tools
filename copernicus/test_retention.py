@@ -67,11 +67,13 @@ def store(tmp_path):
 
 
 TARGET_OUT_OF_REACH = 3
-COLD = "cdse:s2a:sentinel-2-l2a:msil2a:202503:t32ulb"
+STORE_FULL = 75
+COLD ="cdse:s2a:sentinel-2-l2a:msil2a:202503:t32ulb"
 WARM = "cdse:s2b:sentinel-2-l2a:msil2a:202504:t32ulb"
 FRESH = "cdse:s2c:sentinel-2-l2a:msil2a:202505:t32ulb"
 UNKNOWN = "cdse:s2c:sentinel-2-l2a:msil2a:202506:t32ulb"
 COLD_PRODUCT = "S2A_MSIL2A_20250305T103741_N0511_R008_T32ULB_20250322T161215"
+WARM_PRODUCT = "S2B_MSIL2A_20250410T103741_N0511_R008_T32ULB_20250322T161215"
 
 
 def test_delete_size_stops_after_the_least_recently_used_database(store):
@@ -161,7 +163,13 @@ def test_cap_dry_run_wipes_nothing(store, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "settings", [{"cap_gb": 0}, {"cap_gb": 1, "evict_to_percent": 85}, {"cap_gb": 1, "evict_above_percent": 101}]
+    "settings",
+    [
+        {"cap_gb": 0},
+        {"cap_gb": 1, "evict_to_percent": 85},
+        {"cap_gb": 1, "evict_above_percent": 101},
+        {"cap_gb": 1, "refuse_above_percent": 80},
+    ],
 )
 def test_cap_refuses_settings_it_cannot_keep(store, settings):
     exit_code, remaining, log = store(do_it="true", min_idle_days=7, **settings)
@@ -261,6 +269,39 @@ def test_cap_keeps_a_database_queued_since_its_scan(wipe_cold, tmp_path, caplog)
     assert not wipe_cold() and f"Kept, queued since the scan: {COLD}" in caplog.text
     assert (tmp_path / "root" / COLD).is_dir()
     assert [path.name for path in (tmp_path / "queue").iterdir()] == [f"{COLD_PRODUCT}.json"]
+
+
+def test_cap_refuses_writes_when_nothing_idle_can_go(store, tmp_path):
+    sizes = database_sizes(tmp_path / "root")
+    exit_code, remaining, log = store("true", min_idle_days=10000, cap_gb=sum(sizes.values()) / 0.97 / 1024**3)
+    assert exit_code == STORE_FULL
+    assert remaining == [COLD, WARM, FRESH, UNKNOWN]
+    assert "refusing writes" in log
+
+
+def test_cap_wipes_queued_databases_when_only_they_keep_the_store_full(store, tmp_path):
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    (queue / f"{COLD_PRODUCT}.json").write_text("{}\n")
+    sizes = database_sizes(tmp_path / "root")
+    cap = (sum(sizes.values()) - sizes[WARM]) / 0.97  # wiping WARM alone leaves the store above 95 %
+    left = sum(sizes.values()) - sizes[WARM] - sizes[COLD]
+    exit_code, remaining, log = store("true", f"--queue-dir={queue}", min_idle_days=7, cap_gb=cap / 1024**3)
+    assert remaining == [FRESH, UNKNOWN]
+    assert "databases of queued requests too" in log
+    assert exit_code == (0 if left <= 0.70 * cap else TARGET_OUT_OF_REACH)
+
+
+def test_cap_wipes_queued_databases_only_down_to_the_refusal_mark(store, tmp_path):
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    for product in (COLD_PRODUCT, WARM_PRODUCT):
+        (queue / f"{product}.json").write_text("{}\n")
+    sizes = database_sizes(tmp_path / "root")
+    cap = (sum(sizes.values()) - sizes[COLD]) / 0.94  # wiping COLD alone brings the store back below 95 %
+    exit_code, remaining, _ = store("true", f"--queue-dir={queue}", min_idle_days=7, cap_gb=cap / 1024**3)
+    assert remaining == [WARM, FRESH, UNKNOWN]
+    assert exit_code == TARGET_OUT_OF_REACH
 
 
 def test_without_min_free_percent_nothing_is_wiped(store):

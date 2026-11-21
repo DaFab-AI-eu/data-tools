@@ -119,7 +119,8 @@ Retention provides capacity- and usage-driven lifecycle control for the DASI sto
 - `delete_size_gb`: optional; a run stops once this many GiB have been wiped in total. Omit for no limit
 - `cap_gb`: optional; keep the store's own size under this cap instead of watching free space, for a store that shares its file system with other data. The store is measured by adding up the files under its root, and `min_free_percent` and `delete_size_gb` do not apply. Databases with no recorded access count towards the cap but are never wiped, so a store written before DASI 0.3.3 must be cleared or re-archived before it is capped
 - `evict_above_percent`: default 85; with `cap_gb`, retention acts above this share of the cap
-- `evict_to_percent`: default 70; with `cap_gb`, it wipes down to this share. Retention refuses to run unless `0 < evict_to_percent < evict_above_percent <= 100`
+- `evict_to_percent`: default 70; with `cap_gb`, it wipes down to this share. Retention refuses to run unless `0 < evict_to_percent < evict_above_percent <= refuse_above_percent <= 100`
+- `refuse_above_percent`: default 95; with `cap_gb`, retention exits 75 while the store stays above this share, so that writers can wait. With `--queue-dir`, it first wipes the databases of queued requests too, longest idle first, until the store is back below this share, since a request leaves the queue only once ingested
 
 The workflow:
 
@@ -156,6 +157,7 @@ Exit codes:
 | 1 | Retention could not run: the store root or a config file is missing, the cap settings are invalid, `--queue-dir` is missing or given without `cap_gb`, or FDB or DASI reported an error |
 | 2 | Invalid command-line arguments |
 | 3 | Retention cannot free enough space: every database idle for `min_idle_days` has been wiped (or, in a dry run, would be) and free space is still below `min_free_percent`, or, with `cap_gb`, the store is still above `evict_to_percent` of its cap |
+| 75 | With `cap_gb`: the store stays above `refuse_above_percent` of its cap, so writes should wait |
 
 #### Operational Considerations
 
