@@ -125,7 +125,7 @@ class CopernicusKey(dict):
         # The first four tokens are fixed width and padded with "_" (e.g. SLC__1SDV), so split by position.
         mission, mode, type_res, lcp = stem[0:3], stem[4:6], stem[7:11].rstrip("_"), stem[12:16]
         parts = stem[17:].split("_")
-        if stem[3] + stem[6] + stem[11] + stem[16] != "____" or not 3 <= len(parts) <= 6:
+        if len(stem) < 17 or stem[3] + stem[6] + stem[11] + stem[16] != "____" or not 3 <= len(parts) <= 6:
             raise ValueError(f"Invalid Sentinel-1 product ID: {stem}")
         start, stop, abs_orbit = parts[:3]
         if parts[-1] == "rtc":
