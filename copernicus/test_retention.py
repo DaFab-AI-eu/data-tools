@@ -24,7 +24,7 @@ def s2_key(mission, takedate, asset):
 
 @pytest.fixture
 def store(tmp_path):
-    """Four S2 month databases: idle since January, idle since June, just written, and never recorded."""
+    """Four S2 tile-month databases: idle since January, idle since June, just written, and never recorded."""
     from pydasi import Dasi
 
     root = tmp_path / "root"
@@ -49,7 +49,7 @@ def store(tmp_path):
     touch("s2a", "20260101")
     touch("s2b", "20260601")
     for name in ("read.timestamp", "write.timestamp"):
-        (root / "cdse:s2c:sentinel-2-l2a:msil2a:202506" / name).unlink()
+        (root / "cdse:s2c:sentinel-2-l2a:msil2a:202506:t32ulb" / name).unlink()
 
     policy = tmp_path / "retention.yml"
 
@@ -66,10 +66,10 @@ def store(tmp_path):
 
 
 TARGET_OUT_OF_REACH = 3
-COLD = "cdse:s2a:sentinel-2-l2a:msil2a:202503"
-WARM = "cdse:s2b:sentinel-2-l2a:msil2a:202504"
-FRESH = "cdse:s2c:sentinel-2-l2a:msil2a:202505"
-UNKNOWN = "cdse:s2c:sentinel-2-l2a:msil2a:202506"
+COLD = "cdse:s2a:sentinel-2-l2a:msil2a:202503:t32ulb"
+WARM = "cdse:s2b:sentinel-2-l2a:msil2a:202504:t32ulb"
+FRESH = "cdse:s2c:sentinel-2-l2a:msil2a:202505:t32ulb"
+UNKNOWN = "cdse:s2c:sentinel-2-l2a:msil2a:202506:t32ulb"
 
 
 def test_delete_size_stops_after_the_least_recently_used_database(store):

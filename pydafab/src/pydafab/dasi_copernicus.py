@@ -54,7 +54,7 @@ S2_COLLECTIONS = {"MSIL1C": "sentinel-2-l1c", "MSIL2A": "sentinel-2-l2a"}
 S1_COLLECTIONS = {"GRD": "sentinel-1-grd", "SLC": "sentinel-1-slc"}
 
 # The schema's first level (copernicus/ingest/schema): the keys that name the database holding a product
-S2_DATABASE = ("source", "mission", "collection", "level", "takedate")
+S2_DATABASE = ("source", "mission", "collection", "level", "takedate", "gridcode")
 S1_DATABASE = ("source", "mission", "collection", "mode", "type", "takedate")
 
 
@@ -94,7 +94,7 @@ class CopernicusKey(dict):
         """Name of the database that holds the product, as DASI names its folder in the store root.
 
         The schema's first level in lowercase, with takedate as its month,
-        e.g. cdse:s2a:sentinel-2-l2a:msil2a:202503.
+        e.g. cdse:s2a:sentinel-2-l2a:msil2a:202503:t32ulb.
         """
         names = S2_DATABASE if self["mission"].upper().startswith("S2") else S1_DATABASE
         values = (self[name].replace("-", "")[:6] if name == "takedate" else self[name] for name in names)

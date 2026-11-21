@@ -1,7 +1,7 @@
 """Reclaim DASI storage by wiping whole FDB databases, least recently used first.
 
-A database (e.g. /data/root/cdse:s2a:sentinel-2-l2a:msil2a:202503) holds every product
-acquired in one month.
+A database (e.g. /data/root/cdse:s2a:sentinel-2-l2a:msil2a:202503:t32ulb) holds the products
+acquired in one month: for Sentinel-2, in one tile.
 
 Does nothing unless free disk space is below min_free_percent (default 0: disabled). It
 then wipes databases, longest idle first, until their sizes add up to the target.
