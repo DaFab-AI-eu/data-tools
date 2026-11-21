@@ -53,6 +53,10 @@ METADATA_ASSET = "metadata"
 S2_COLLECTIONS = {"MSIL1C": "sentinel-2-l1c", "MSIL2A": "sentinel-2-l2a"}
 S1_COLLECTIONS = {"GRD": "sentinel-1-grd", "SLC": "sentinel-1-slc"}
 
+# The schema's first level (copernicus/ingest/schema): the keys that name the database holding a product
+S2_DATABASE = ("source", "mission", "collection", "level", "takedate")
+S1_DATABASE = ("source", "mission", "collection", "mode", "type", "takedate")
+
 
 def _sanitize(value: object) -> str:
     s = str(value).split(";", 1)[0]
@@ -85,6 +89,16 @@ class CopernicusKey(dict):
         key = cls.from_product_id(source, product_id, METADATA_ASSET)
         key["mediatype"] = "application_json"
         return key
+
+    def database(self) -> str:
+        """Name of the database that holds the product, as DASI names its folder in the store root.
+
+        The schema's first level in lowercase, with takedate as its month,
+        e.g. cdse:s2a:sentinel-2-l2a:msil2a:202503.
+        """
+        names = S2_DATABASE if self["mission"].upper().startswith("S2") else S1_DATABASE
+        values = (self[name].replace("-", "")[:6] if name == "takedate" else self[name] for name in names)
+        return ":".join(values).lower()
 
     @classmethod
     def from_stac(cls, source: str, item: Item, asset_name: str | None = None) -> Self:
