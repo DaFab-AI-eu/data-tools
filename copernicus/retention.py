@@ -15,6 +15,11 @@ shares its file system with other data, where free space says nothing about the 
 the files under the store root and, above evict_above_percent of the cap (default 85), wipes
 databases, longest idle first, down to evict_to_percent (default 70).
 
+With --queue-dir, the ingestion queue's folder (one <product ID>.json per queued request, and the
+writers' <database>.database.lock folders), the cap runs beside ingestion and staging instead of in
+a maintenance window: it passes over a database that is locked or that a queued request names, and
+wipes one only after taking its lock and reading its last use and the queue again.
+
 Exits 3 if free space would still be below the target, or the store above evict_to_percent of its
 cap, after wiping every idle database.
 
@@ -35,6 +40,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -82,6 +88,13 @@ def _parse_arguments() -> argparse.Namespace:
         type=Path,
         help="Dasi configuration of the store. default: /tools/copernicus/ingest/dasi.yml",
         default=Path("/tools/copernicus/ingest/dasi.yml"),
+    )
+    arg_parser.add_argument(
+        "--queue-dir",
+        type=Path,
+        help="With cap_gb: the ingestion queue, one <product ID>.json per request and the writers' "
+        "<database>.database.lock folders, so that retention runs beside ingestion and staging. default: none",
+        default=None,
     )
     arg_parser.add_argument(
         "--do-it",
@@ -195,7 +208,71 @@ def _wipe(dasi: Dasi, database: dict) -> None:
         logger.debug("%s", element)
 
 
-def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool) -> None:
+def _queued_databases(queue_dir: Path, warn: bool = True) -> set[str]:
+    """The databases that the queued requests, one <product ID>.json each, will write."""
+    from pydafab import INGESTORS
+    from pydafab.dasi_copernicus import CopernicusKey
+
+    databases = set()
+    for request in queue_dir.glob("*.json"):
+        try:
+            collection = CopernicusKey.from_product_id("", request.stem)["collection"]
+            databases.add(CopernicusKey.from_product_id(INGESTORS[collection].source, request.stem).database())
+        except (KeyError, ValueError):
+            if warn:
+                logger.warning("Queued request names no product that an ingestor archives: %s", request.name)
+    return databases
+
+
+def _still_idle(dasi_config: Path, database: dict, policy: dict) -> bool:
+    """Whether FDB still records the database as idle beyond the policy's floor."""
+    request = ",".join(f"{k}={v}" for k, v in _full_date_key(database["key"]).items())
+    older_than = f"--older-than={_older_than(policy)}"
+    found = subprocess.run(
+        ["fdb-last-access", f"--config={dasi_config}", "--json", "--raw", older_than, request],
+        capture_output=True,
+        text=True,
+    )
+    return found.returncode == 0 and bool(json.loads(found.stdout or "[]"))
+
+
+def _wipe_unless_in_use(
+    dasi: Dasi,
+    dasi_config: Path,
+    database: dict,
+    policy: dict,
+    queue_dir: Path,
+    description: str,
+) -> bool:
+    """Wipe a database under its writers' lock, unless it is locked, or was used or queued since the scan.
+
+    Returns whether the database is gone: wiped here, or by another run since the scan.
+    """
+    path = Path(database["location"])
+    lock = queue_dir / f"{path.name}.database.lock"
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        logger.info("Kept, locked: %s", path.name)
+        return False
+    try:
+        if not path.is_dir():
+            logger.info("Gone since the scan: %s", path.name)
+            return True
+        if path.name in _queued_databases(queue_dir, warn=False):
+            logger.info("Kept, queued since the scan: %s", path.name)
+            return False
+        if not _still_idle(dasi_config, database, policy):
+            logger.info("Kept, used since the scan: %s", path.name)
+            return False
+        logger.info("Wiping: %s", description)
+        _wipe(dasi, database)
+        return True
+    finally:
+        lock.rmdir()
+
+
+def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool, queue_dir: Path | None = None) -> None:
     if not policy["cap_gb"] > 0 or not 0 < policy["evict_to_percent"] < policy["evict_above_percent"] <= 100:
         raise SystemExit("Invalid cap: cap_gb must be above 0, and 0 < evict_to_percent < evict_above_percent <= 100")
     cap = policy["cap_gb"] * GIB
@@ -206,27 +283,36 @@ def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool) -> None:
         return
 
     target = cap * policy["evict_to_percent"] / 100
+    queued = _queued_databases(queue_dir) if queue_dir is not None else set()
     dasi = Dasi(str(dasi_config))
     for database in _idle_databases(dasi_config, policy):
         if used <= target:
             break
         path = Path(database["location"])
+        if path.name in queued:
+            logger.info("Kept, queued: %s", path.name)
+            continue
+        if queue_dir is not None and (queue_dir / f"{path.name}.database.lock").is_dir():
+            logger.info("Kept, locked: %s", path.name)
+            continue
         size = _dir_size(path)
         description = f"{path.name} [{size / GIB:.1f} GiB, idle {database['age'] / 3600:.1f} h]"
         if not do_it:
             logger.info("Would wipe: %s", description)
             used -= size
-        else:
+        elif queue_dir is None:
             logger.info("Wiping: %s", description)
             _wipe(dasi, database)
             used = _dir_size(root)  # measured again, so that the stop counts what the wipe actually freed
+        elif _wipe_unless_in_use(dasi, dasi_config, database, policy, queue_dir, description):
+            used = _dir_size(root)
 
     logger.info("Store now %.1f GiB (%.1f%% of its cap)", used / GIB, used / cap * 100)
     if not do_it:
         logger.info("Dry run: pass --do-it=true to wipe these databases.")
     if used > target:
         logger.error(
-            "No idle databases left to wipe; the store stays above %s%% of its cap.", policy["evict_to_percent"]
+            "The databases that may go are gone; the store stays above %s%% of its cap.", policy["evict_to_percent"]
         )
         sys.exit(EXIT_TARGET_OUT_OF_REACH)
 
@@ -253,6 +339,8 @@ def _run_clear_all(root: Path, do_it: bool) -> None:
 def main() -> None:
     args = _parse_arguments()
     setup_logging(args.verbose)
+    # A stop (SIGTERM, as Kubernetes and Slurm send) runs the finally blocks, which release the locks this run holds
+    signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
     do_it = args.do_it == "true"
 
     if not args.root.is_dir() or args.root.is_symlink():
@@ -263,8 +351,10 @@ def main() -> None:
     else:
         settings = yaml.safe_load(args.config.read_text()) if args.config.is_file() else None
         policy = DEFAULT_POLICY | (settings or {})
+        if args.queue_dir is not None and (policy["cap_gb"] is None or not args.queue_dir.is_dir()):
+            raise SystemExit(f"--queue-dir needs cap_gb and an existing folder: {args.queue_dir}")
         if policy["cap_gb"] is not None:
-            _run_cap(args.root, args.dasi_config, policy, do_it)
+            _run_cap(args.root, args.dasi_config, policy, do_it, args.queue_dir)
         else:
             _run_retention(args.root, args.dasi_config, policy, do_it)
 

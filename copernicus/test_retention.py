@@ -1,5 +1,6 @@
 """End to end against FDB access timestamps and a real store: runs in the DASI image."""
 
+import logging
 import shutil
 import subprocess
 import sys
@@ -53,11 +54,11 @@ def store(tmp_path):
 
     policy = tmp_path / "retention.yml"
 
-    def run(do_it, **settings):
+    def run(do_it, *options, **settings):
         policy.write_text("".join(f"{name}: {value}\n" for name, value in settings.items()))
         result = subprocess.run(
             [sys.executable, str(RETENTION), f"--root={root}", f"--config={policy}",
-             f"--dasi-config={dasi_config}", f"--do-it={do_it}"],
+             f"--dasi-config={dasi_config}", f"--do-it={do_it}", *options],
             capture_output=True, text=True, check=False,
         )
         return result.returncode, sorted(path.name for path in root.iterdir()), result.stderr
@@ -70,6 +71,7 @@ COLD = "cdse:s2a:sentinel-2-l2a:msil2a:202503:t32ulb"
 WARM = "cdse:s2b:sentinel-2-l2a:msil2a:202504:t32ulb"
 FRESH = "cdse:s2c:sentinel-2-l2a:msil2a:202505:t32ulb"
 UNKNOWN = "cdse:s2c:sentinel-2-l2a:msil2a:202506:t32ulb"
+COLD_PRODUCT = "S2A_MSIL2A_20250305T103741_N0511_R008_T32ULB_20250322T161215"
 
 
 def test_delete_size_stops_after_the_least_recently_used_database(store):
@@ -165,6 +167,100 @@ def test_cap_refuses_settings_it_cannot_keep(store, settings):
     exit_code, remaining, log = store(do_it="true", min_idle_days=7, **settings)
     assert exit_code == 1 and "Invalid cap" in log
     assert remaining == [COLD, WARM, FRESH, UNKNOWN]
+
+
+def import_retention():
+    sys.path.insert(0, str(Path(__file__).parent))
+    import retention
+
+    return retention
+
+
+def cap_after_warm(sizes):
+    """A cap that leaves the store at 90 % of it once WARM alone is wiped."""
+    return (sum(sizes.values()) - sizes[WARM]) / 0.90
+
+
+def test_cap_keeps_a_locked_database(store, tmp_path):
+    queue = tmp_path / "queue"
+    (queue / f"{COLD}.database.lock").mkdir(parents=True)
+    cap_gb = cap_after_warm(database_sizes(tmp_path / "root")) / 1024**3
+    _, _, log = store("false", f"--queue-dir={queue}", min_idle_days=7, cap_gb=cap_gb)
+    assert f"Kept, locked: {COLD}" in log and f"Would wipe: {WARM}" in log and f"Would wipe: {COLD}" not in log
+    _, remaining, log = store("true", f"--queue-dir={queue}", min_idle_days=7, cap_gb=cap_gb)
+    assert COLD in remaining and WARM not in remaining
+    assert f"Kept, locked: {COLD}" in log
+    assert (queue / f"{COLD}.database.lock").is_dir()
+
+
+def test_cap_keeps_a_database_that_a_queued_request_names(store, tmp_path):
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    (queue / f"{COLD_PRODUCT}.json").write_text("{}\n")
+    sizes = database_sizes(tmp_path / "root")
+    _, remaining, log = store("true", f"--queue-dir={queue}", min_idle_days=7, cap_gb=cap_after_warm(sizes) / 1024**3)
+    assert COLD in remaining and WARM not in remaining
+    assert f"Kept, queued: {COLD}" in log
+
+
+def test_cap_warns_once_of_a_queued_request_it_cannot_read(store, tmp_path):
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    (queue / "not-a-product.json").write_text("{}\n")
+    sizes = database_sizes(tmp_path / "root")
+    cap = sum(sizes.values()) / 0.90
+    _, remaining, log = store("true", f"--queue-dir={queue}", min_idle_days=7, cap_gb=cap / 1024**3)
+    assert log.count("Queued request names no product that an ingestor archives: not-a-product.json") == 1
+    assert remaining == cap_outcome(sizes, cap)[0]
+
+
+def test_queue_dir_must_exist_and_needs_cap_gb(store, tmp_path):
+    exit_code, _, log = store("true", f"--queue-dir={tmp_path / 'missing'}", min_idle_days=7, cap_gb=1)
+    assert exit_code == 1 and "--queue-dir needs cap_gb and an existing folder" in log
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    exit_code, remaining, log = store("true", f"--queue-dir={queue}", min_free_percent=100, min_idle_days=7)
+    assert exit_code == 1 and "--queue-dir needs cap_gb and an existing folder" in log
+    assert remaining == [COLD, WARM, FRESH, UNKNOWN]
+
+
+@pytest.fixture
+def wipe_cold(store, tmp_path, caplog):
+    """Scan the store as the cap does, then return a call that tries to wipe COLD, as scanned, under its lock."""
+    from pydasi import Dasi
+
+    caplog.set_level(logging.INFO)
+    retention = import_retention()
+    dasi_config = tmp_path / "dasi.yml"
+    policy = retention.DEFAULT_POLICY | {"min_idle_days": 7}
+    [cold] = [d for d in retention._idle_databases(dasi_config, policy) if Path(d["location"]).name == COLD]
+    (tmp_path / "queue").mkdir()
+    dasi = Dasi(str(dasi_config))
+    return lambda: retention._wipe_unless_in_use(dasi, dasi_config, cold, policy, tmp_path / "queue", COLD)
+
+
+def test_cap_wipes_under_the_lock_and_releases_it(wipe_cold, tmp_path, caplog):
+    assert wipe_cold()
+    assert not (tmp_path / "root" / COLD).exists() and not any((tmp_path / "queue").iterdir())
+    assert wipe_cold() and f"Gone since the scan: {COLD}" in caplog.text
+    assert not any((tmp_path / "queue").iterdir())
+
+
+def test_cap_keeps_a_database_used_since_its_scan(wipe_cold, tmp_path, caplog):
+    subprocess.run(
+        ["fdb-touch", f"--config={tmp_path / 'dasi.yml'}", "--read", "--raw", "--minimum-keys=",
+         "source=cdse,mission=s2a"],
+        check=True, capture_output=True,
+    )
+    assert not wipe_cold() and f"Kept, used since the scan: {COLD}" in caplog.text
+    assert (tmp_path / "root" / COLD).is_dir() and not any((tmp_path / "queue").iterdir())
+
+
+def test_cap_keeps_a_database_queued_since_its_scan(wipe_cold, tmp_path, caplog):
+    (tmp_path / "queue" / f"{COLD_PRODUCT}.json").write_text("{}\n")
+    assert not wipe_cold() and f"Kept, queued since the scan: {COLD}" in caplog.text
+    assert (tmp_path / "root" / COLD).is_dir()
+    assert [path.name for path in (tmp_path / "queue").iterdir()] == [f"{COLD_PRODUCT}.json"]
 
 
 def test_without_min_free_percent_nothing_is_wiped(store):

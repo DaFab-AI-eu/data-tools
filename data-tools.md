@@ -141,20 +141,25 @@ python copernicus/retention.py --root=/data/root --config=copernicus/ingest/rete
 python copernicus/retention.py --root=/data/root --clear-all --do-it=true
 ```
 
-`--dasi-config` (default `/tools/copernicus/ingest/dasi.yml`) names the DASI configuration of the store.
+`--dasi-config` (default `/tools/copernicus/ingest/dasi.yml`) names the DASI configuration of the store. With `cap_gb`, `--queue-dir` names the folder of the ingestion queue, which must exist: one `<product ID>.json` per queued request, and the writers' locks. Retention then runs beside ingestion and staging: it passes over a database that is locked or that a queued request names, and wipes one only after taking its lock and reading its last use and the queue again. This holds only if the writers keep to the same rules:
+
+- A writer locks the database it will write by making the folder `<CopernicusKey.database()>.database.lock` in the queue's folder with one `mkdir`, before its duplicate checks, and removes it only after closing its DASI handle following the flush. If the folder exists, the database is locked: the writer waits and tries again
+- A request leaves the queue only after its flush
+- Readers take no lock. A read that starts after a wipe finds the database whole or not at all; a read already under way can fail and should be retried
+- A lock outlives a process killed outright (`SIGKILL`, a lost node) and keeps its database from being wiped or written until it is removed by hand. On `SIGTERM`, retention releases the locks it holds
 
 Exit codes:
 
 | Code | Meaning |
 |---|---|
 | 0 | Success. Either there was already enough free space, or retention wiped enough to reach `min_free_percent`, or it wiped as much as `delete_size_gb` allows in one run |
-| 1 | Retention could not run: the store root or a config file is missing, the cap settings are invalid, or FDB or DASI reported an error |
+| 1 | Retention could not run: the store root or a config file is missing, the cap settings are invalid, `--queue-dir` is missing or given without `cap_gb`, or FDB or DASI reported an error |
 | 2 | Invalid command-line arguments |
 | 3 | Retention cannot free enough space: every database idle for `min_idle_days` has been wiped (or, in a dry run, would be) and free space is still below `min_free_percent`, or, with `cap_gb`, the store is still above `evict_to_percent` of its cap |
 
 #### Operational Considerations
 
-Retention is designed to run as a **blocking scheduled task**, a maintenance window with no ingest or stage activity, because the access times are read before the wipes and a read in between would not be seen. FDB only allows a database's owner to wipe it, so retention must run as the same user as ingest. FDB updates a timestamp at most once an hour within one process (`FDB_ACCESS_TIMESTAMP_GRANULARITY`), which is immaterial at the scale of `min_idle_days`. In hours it is not: a process that lives longer than an hour records its reads of a database at most hourly, so keep `min_idle_hours` above 1 or lower the granularity.
+Without `--queue-dir`, retention is designed to run as a **blocking scheduled task**, a maintenance window with no ingest or stage activity, because the access times are read before the wipes and a read in between would not be seen. With `--queue-dir` it can run beside ingestion and staging, since it reads a database's last use again under that database's lock. FDB only allows a database's owner to wipe it, so retention must run as the same user as ingest. FDB updates a timestamp at most once an hour within one process (`FDB_ACCESS_TIMESTAMP_GRANULARITY`), which is immaterial at the scale of `min_idle_days`. In hours it is not: a process that lives longer than an hour records its reads of a database at most hourly, so keep `min_idle_hours` above 1 or lower the granularity.
 
 ---
 
