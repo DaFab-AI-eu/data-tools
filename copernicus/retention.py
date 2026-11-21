@@ -10,7 +10,13 @@ then wipes databases, longest idle first, until their sizes add up to the target
     delete_size_gb (default unlimited): stop a run once this much has been wiped
 Access times and sizes come from FDB. Databases with no recorded access are never wiped.
 
-Exits 3 if free space would still be below the target after wiping every idle database.
+With cap_gb set, retention keeps the store's own size under that cap instead, for a store that
+shares its file system with other data, where free space says nothing about the store. It adds up
+the files under the store root and, above evict_above_percent of the cap (default 85), wipes
+databases, longest idle first, down to evict_to_percent (default 70).
+
+Exits 3 if free space would still be below the target, or the store above evict_to_percent of its
+cap, after wiping every idle database.
 
 --clear-all wipes everything under the store root, ignoring the policy. Without
 --do-it=true every mode is a dry run.
@@ -26,8 +32,10 @@ import argparse
 import json
 import logging
 import math
+import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -41,7 +49,15 @@ logger = logging.getLogger(__name__)
 GIB = 1024**3
 SECONDS_PER_DAY = 86400
 EXIT_TARGET_OUT_OF_REACH = 3
-DEFAULT_POLICY = {"min_free_percent": 0, "min_idle_days": 30, "min_idle_hours": None, "delete_size_gb": math.inf}
+DEFAULT_POLICY = {
+    "min_free_percent": 0,
+    "min_idle_days": 30,
+    "min_idle_hours": None,
+    "delete_size_gb": math.inf,
+    "cap_gb": None,
+    "evict_above_percent": 85,
+    "evict_to_percent": 70,
+}
 
 __copyright__ = "Copyright 2025, ECMWF"
 __license__ = "Apache License Version 2.0"
@@ -102,6 +118,30 @@ def _older_than(policy: dict) -> str:
     return f"{round(seconds)}s"
 
 
+def _idle_databases(dasi_config: Path, policy: dict) -> list[dict]:
+    """The databases idle longer than the policy's floor, as fdb-last-access reports them, longest idle first."""
+    idle = json.loads(
+        subprocess.check_output(
+            ["fdb-last-access", f"--config={dasi_config}", "--all", "--json", f"--older-than={_older_than(policy)}"]
+        )
+    )
+    return sorted(idle, key=lambda database: database["age"], reverse=True)
+
+
+def _dir_size(path: Path) -> int:
+    """Bytes in the regular files below path, not following symlinks; a file deleted meanwhile counts as gone."""
+    total = 0
+    for directory, _folders, files in os.walk(path):
+        for name in files:
+            try:
+                status = os.lstat(os.path.join(directory, name))
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(status.st_mode):
+                total += status.st_size
+    return total
+
+
 def _run_retention(root: Path, dasi_config: Path, policy: dict[str, float], do_it: bool) -> None:
     usage = shutil.disk_usage(root)
     target_free = usage.total * policy["min_free_percent"] / 100
@@ -118,14 +158,9 @@ def _run_retention(root: Path, dasi_config: Path, policy: dict[str, float], do_i
         logger.info("Free space above threshold; nothing to delete.")
         return
 
-    idle = json.loads(
-        subprocess.check_output(
-            ["fdb-last-access", f"--config={dasi_config}", "--all", "--json", f"--older-than={_older_than(policy)}"]
-        )
-    )
     dasi = Dasi(str(dasi_config))
     freed = 0
-    for database in sorted(idle, key=lambda database: database["age"], reverse=True):
+    for database in _idle_databases(dasi_config, policy):
         if usage.free + freed >= target_free or freed >= delete_size:
             break
         key = _full_date_key(database["key"])
@@ -152,6 +187,47 @@ def _run_retention(root: Path, dasi_config: Path, policy: dict[str, float], do_i
         logger.info("Dry run: pass --do-it=true to wipe these databases.")
     if usage.free + freed < target_free and freed < delete_size:
         logger.error("No idle databases left to wipe; free space stays below the target.")
+        sys.exit(EXIT_TARGET_OUT_OF_REACH)
+
+
+def _wipe(dasi: Dasi, database: dict) -> None:
+    for element in dasi.wipe({k: [v] for k, v in _full_date_key(database["key"]).items()}, doit=True):
+        logger.debug("%s", element)
+
+
+def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool) -> None:
+    if not policy["cap_gb"] > 0 or not 0 < policy["evict_to_percent"] < policy["evict_above_percent"] <= 100:
+        raise SystemExit("Invalid cap: cap_gb must be above 0, and 0 < evict_to_percent < evict_above_percent <= 100")
+    cap = policy["cap_gb"] * GIB
+    used = _dir_size(root)
+    logger.info("Store: %.1f of its %.1f GiB cap (%.1f%%)", used / GIB, cap / GIB, used / cap * 100)
+    if used <= cap * policy["evict_above_percent"] / 100:
+        logger.info("Store at or below %s%% of its cap; nothing to delete.", policy["evict_above_percent"])
+        return
+
+    target = cap * policy["evict_to_percent"] / 100
+    dasi = Dasi(str(dasi_config))
+    for database in _idle_databases(dasi_config, policy):
+        if used <= target:
+            break
+        path = Path(database["location"])
+        size = _dir_size(path)
+        description = f"{path.name} [{size / GIB:.1f} GiB, idle {database['age'] / 3600:.1f} h]"
+        if not do_it:
+            logger.info("Would wipe: %s", description)
+            used -= size
+        else:
+            logger.info("Wiping: %s", description)
+            _wipe(dasi, database)
+            used = _dir_size(root)  # measured again, so that the stop counts what the wipe actually freed
+
+    logger.info("Store now %.1f GiB (%.1f%% of its cap)", used / GIB, used / cap * 100)
+    if not do_it:
+        logger.info("Dry run: pass --do-it=true to wipe these databases.")
+    if used > target:
+        logger.error(
+            "No idle databases left to wipe; the store stays above %s%% of its cap.", policy["evict_to_percent"]
+        )
         sys.exit(EXIT_TARGET_OUT_OF_REACH)
 
 
@@ -186,7 +262,11 @@ def main() -> None:
         _run_clear_all(args.root, do_it)
     else:
         settings = yaml.safe_load(args.config.read_text()) if args.config.is_file() else None
-        _run_retention(args.root, args.dasi_config, DEFAULT_POLICY | (settings or {}), do_it)
+        policy = DEFAULT_POLICY | (settings or {})
+        if policy["cap_gb"] is not None:
+            _run_cap(args.root, args.dasi_config, policy, do_it)
+        else:
+            _run_retention(args.root, args.dasi_config, policy, do_it)
 
 
 if __name__ == "__main__":
