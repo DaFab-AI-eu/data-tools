@@ -49,3 +49,14 @@ def test_database_is_the_folder_dasi_makes(tmp_path):
     reader = Dasi(str(config))
     assert [[bytes(r.data) for r in reader.retrieve(key.to_dasi_query())] for key in keys] == [[b"x"], [b"x"]]
     assert sorted(path.name for path in root.iterdir()) == sorted(database for *_, database in EXAMPLES)
+
+
+def test_a_sentinel_2_database_holds_one_tile_for_one_month():
+    def database(product_id):
+        return CopernicusKey.from_product_id("CDSE", product_id).database()
+
+    first = database("S2A_MSIL2A_20250322T103741_N0511_R008_T32ULB_20250322T161215")
+    assert database("S2A_MSIL2A_20250330T103741_N0511_R008_T32ULB_20250330T161215") == first
+    assert database("S2A_MSIL2A_20250401T103741_N0511_R008_T32ULB_20250401T161215") != first
+    assert database("S2A_MSIL2A_20250322T103741_N0511_R008_T32ULC_20250322T161215") != first
+    assert database("S2B_MSIL2A_20250322T103741_N0511_R008_T32ULB_20250322T161215") != first

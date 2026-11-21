@@ -36,11 +36,11 @@ The base `StacIngestor` accepts a configurable STAC catalogue; each implementati
 Product metadata and binary assets share one DASI store, defined by `dasi.yml` and `schema`:
 
 ```text
-DASI Store (one database per acquisition month)
+DASI Store (one database per acquisition month, and per tile for Sentinel-2)
     └─→ Product → STAC document (reserved asset "metadata") + selected product assets
 ```
 
-Sentinel product identifiers are parsed into hierarchical archive keys containing source, mission, acquisition, processing, orbit, and spatial attributes, extended with the asset name and media type. The raw STAC document is archived under the reserved asset name `metadata`, so a product's metadata and data always live in the same database. `CopernicusKey.database()` names that database: the schema's first level in lowercase, with `takedate` as its month, which is the name DASI gives its folder in the store root. Databases are keyed by acquisition month, so whole-database retention removes whole months rather than a tile's entire history. Every key, including the date, is derived from the product ID. The schema types `takedate` as `YearMonth` at the database level, so FDB stores `2025-03-22` there as `202503`, and keeps the full date one level down; `YearMonth` needs FDB 5.22 or later. Queries name a whole date: `takedate=2025-03` is rejected, so list without `takedate` to see a month.
+Sentinel product identifiers are parsed into hierarchical archive keys containing source, mission, acquisition, processing, orbit, and spatial attributes, extended with the asset name and media type. The raw STAC document is archived under the reserved asset name `metadata`, so a product's metadata and data always live in the same database. `CopernicusKey.database()` names that database: the schema's first level in lowercase, with `takedate` as its month, which is the name DASI gives its folder in the store root. Databases are keyed by acquisition month, and Sentinel-2's also by tile, so a Sentinel-2 database holds one tile's month: whole-database retention removes a few GB at a time, and writers of different tiles never share a database. Every key, including the date, is derived from the product ID. The schema types `takedate` as `YearMonth` at the database level, so FDB stores `2025-03-22` there as `202503`, and keeps the full date one level down; `YearMonth` needs FDB 5.22 or later. Queries name a whole date: `takedate=2025-03` is rejected, so list without `takedate` to see a month.
 
 Every key carries a `collection` (`sentinel-2-l1c`, `sentinel-2-l2a`, `sentinel-1-grd`, `sentinel-1-slc` or `sentinel-1-rtc`), read from the product ID and checked against the STAC item. A derived product can keep the identity of its source: a Sentinel-1 RTC product keeps that of the GRD it was made from, so without the collection the two would share a key and overwrite each other. A DASI `list` that omits `collection` returns every collection; specify it to select one.
 
@@ -111,7 +111,7 @@ Metadata retrieval is mandatory, while asset retrieval is optional and selective
 
 ### 2.4 Retention Operation
 
-Retention provides capacity- and usage-driven lifecycle control for the DASI store. Each FDB database under the store root holds every product acquired in one month, and is the unit retention removes. FDB (from DASI 0.3.3) records when each database was last read and last written: a DASI `retrieve`, as used by staging, counts as a read and archiving as a write, while a `list`, as used by ingest's duplicate checks, counts as neither. The policy is read from `retention.yml`. Every setting is optional, and so is the file: with no file or no settings, retention does nothing.
+Retention provides capacity- and usage-driven lifecycle control for the DASI store. Each FDB database under the store root holds the products acquired in one month, for Sentinel-2 in one tile, and is the unit retention removes. FDB (from DASI 0.3.3) records when each database was last read and last written: a DASI `retrieve`, as used by staging, counts as a read and archiving as a write, while a `list`, as used by ingest's duplicate checks, counts as neither. The policy is read from `retention.yml`. Every setting is optional, and so is the file: with no file or no settings, retention does nothing.
 
 - `min_free_percent`: optional; retention acts only when free disk space is below this, and wipes until it is met again. 0 or omitted disables retention
 - `min_idle_days`: optional, default 30; databases read or written within this many days are never wiped. 0 removes the floor
@@ -160,11 +160,11 @@ Retention is designed to run as a **blocking scheduled task**, a maintenance win
 |------------|----------------|
 | **Catalogue Search** | Collection, datetime, bounding box, cloud cover, and result limits |
 | **Product Lookup** | Exact STAC product ID with optional collection restriction |
-| **Product Archive** | Raw STAC documents and selected assets in one DASI store, keyed by acquisition month |
+| **Product Archive** | Raw STAC documents and selected assets in one DASI store, keyed by acquisition month, and Sentinel-2's also by tile |
 | **Duplicate Handling** | Existing products and requested assets are skipped |
 | **Data Staging** | Metadata and selected assets written to local files |
 | **Sentinel Support** | Sentinel-2 and Sentinel-1 GRD/SLC from Copernicus; Sentinel-1 radiometrically terrain corrected (RTC) from the Planetary Computer |
-| **Storage Lifecycle** | Capacity-driven retention of the least recently used months, or explicit full-store clearing, with dry-run inspection |
+| **Storage Lifecycle** | Capacity-driven retention of the least recently used databases, or explicit full-store clearing, with dry-run inspection |
 | **Integration Model** | Python API and command-line tools for automated workflows |
 
 ---
