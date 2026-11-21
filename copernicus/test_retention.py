@@ -3,6 +3,7 @@
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -88,6 +89,21 @@ def test_never_wipes_recently_accessed_or_unrecorded_databases(store):
 def test_min_idle_days_defaults_to_30(store):
     _, remaining, _ = store(do_it="true", min_free_percent=100)
     assert remaining == [FRESH, UNKNOWN]
+
+
+def test_min_idle_hours_replaces_min_idle_days(store, tmp_path):
+    hours_ago = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%Y%m%d%H%M%S")
+    subprocess.run(
+        ["fdb-touch", f"--config={tmp_path / 'dasi.yml'}", "--read", "--write", "--raw", "--minimum-keys=",
+         f"--time={hours_ago}", "source=cdse,mission=s2c"],
+        check=True, capture_output=True,
+    )
+    for name in ("read.timestamp", "write.timestamp"):  # fdb-touch recorded UNKNOWN too; it stays unrecorded
+        (tmp_path / "root" / UNKNOWN / name).unlink()
+    _, remaining, _ = store(do_it="true", min_free_percent=100, min_idle_days=7, min_idle_hours=3.5)
+    assert remaining == [FRESH, UNKNOWN]
+    _, remaining, _ = store(do_it="true", min_free_percent=100, min_idle_days=7, min_idle_hours=2.5)
+    assert remaining == [UNKNOWN]
 
 
 def test_min_idle_days_0_spares_only_unrecorded_databases(store):
