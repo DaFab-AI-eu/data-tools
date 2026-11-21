@@ -111,6 +111,62 @@ def test_min_idle_days_0_spares_only_unrecorded_databases(store):
     assert remaining == [UNKNOWN]
 
 
+def database_sizes(root):
+    return {path.name: sum(f.stat().st_size for f in path.rglob("*") if f.is_file()) for path in root.iterdir()}
+
+
+def cap_outcome(sizes, cap, evict_to=0.70):
+    """What the cap should wipe: the idle databases, longest idle first, until the store is at evict_to."""
+    used, wiped = sum(sizes.values()), []
+    for name in (COLD, WARM):
+        if used <= evict_to * cap:
+            break
+        wiped.append(name)
+        used -= sizes[name]
+    return sorted(set(sizes) - set(wiped)), used
+
+
+def test_cap_wipes_the_least_recently_used_down_to_its_lower_mark(store, tmp_path):
+    sizes = database_sizes(tmp_path / "root")
+    cap = sum(sizes.values()) / 0.90
+    expected, left = cap_outcome(sizes, cap)
+    exit_code, remaining, log = store(do_it="true", min_idle_days=7, cap_gb=cap / 1024**3)
+    assert remaining == expected and COLD not in remaining
+    assert exit_code == (0 if left <= 0.70 * cap else TARGET_OUT_OF_REACH)
+    assert f"Wiping: {COLD}" in log
+
+
+def test_cap_wipes_nothing_below_its_upper_mark(store, tmp_path):
+    sizes = database_sizes(tmp_path / "root")
+    exit_code, remaining, _ = store(do_it="true", min_idle_days=7, cap_gb=sum(sizes.values()) / 0.80 / 1024**3)
+    assert exit_code == 0
+    assert remaining == [COLD, WARM, FRESH, UNKNOWN]
+
+
+def test_cap_that_idle_databases_cannot_meet_exits_3(store, tmp_path):
+    sizes = database_sizes(tmp_path / "root")
+    cap = (sizes[FRESH] + sizes[UNKNOWN]) / 0.75  # what the idle databases leave stays above 70 %
+    exit_code, remaining, _ = store(do_it="true", min_idle_days=7, cap_gb=cap / 1024**3)
+    assert exit_code == TARGET_OUT_OF_REACH
+    assert remaining == [FRESH, UNKNOWN]
+
+
+def test_cap_dry_run_wipes_nothing(store, tmp_path):
+    sizes = database_sizes(tmp_path / "root")
+    _, remaining, log = store(do_it="false", min_idle_days=7, cap_gb=sum(sizes.values()) / 0.90 / 1024**3)
+    assert remaining == [COLD, WARM, FRESH, UNKNOWN]
+    assert f"Would wipe: {COLD}" in log
+
+
+@pytest.mark.parametrize(
+    "settings", [{"cap_gb": 0}, {"cap_gb": 1, "evict_to_percent": 85}, {"cap_gb": 1, "evict_above_percent": 101}]
+)
+def test_cap_refuses_settings_it_cannot_keep(store, settings):
+    exit_code, remaining, log = store(do_it="true", min_idle_days=7, **settings)
+    assert exit_code == 1 and "Invalid cap" in log
+    assert remaining == [COLD, WARM, FRESH, UNKNOWN]
+
+
 def test_without_min_free_percent_nothing_is_wiped(store):
     exit_code, remaining, _ = store(do_it="true")
     assert exit_code == 0
