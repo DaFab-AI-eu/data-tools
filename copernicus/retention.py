@@ -22,6 +22,9 @@ wipes one only after taking its lock and reading its last use and the queue agai
 When the store would stay above refuse_above_percent of its cap (default 95), the databases of
 queued requests go too, longest idle first, until it is back below that mark, since a request
 leaves the queue only once ingested.
+In cap mode a database leaves the store in one rename into .trash in the store root, which FDB does
+not read as a database, and is deleted there, so a new reader or a stopped run finds it whole or
+gone; a run first deletes what an earlier one left in .trash, which the store counts until then.
 
 Exits 3 if free space would still be below the target, or the store above evict_to_percent of its
 cap, after wiping every idle database. Exits 75 while the store stays above refuse_above_percent of
@@ -48,6 +51,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import yaml
@@ -209,9 +213,32 @@ def _run_retention(root: Path, dasi_config: Path, policy: dict[str, float], do_i
         sys.exit(EXIT_TARGET_OUT_OF_REACH)
 
 
-def _wipe(dasi: Dasi, database: dict) -> None:
-    for element in dasi.wipe({k: [v] for k, v in _full_date_key(database["key"]).items()}, doit=True):
-        logger.debug("%s", element)
+def _remove_tree(path: Path) -> None:
+    """Delete a directory tree as far as it can be deleted now.
+
+    Entries that another process deletes meanwhile are skipped. Any other failure, such as an NFS client's
+    EBUSY for a file that a reader still holds open, is logged and left for a later run.
+    """
+
+    def keep(_function, name, exc_info):
+        if not issubclass(exc_info[0], FileNotFoundError):
+            logger.warning("Could not delete %s yet: %s", name, exc_info[1])
+
+    shutil.rmtree(path, onerror=keep)
+
+
+def _prepare_trash(trash: Path) -> None:
+    """Create the store's .trash, and delete what earlier runs left in it."""
+    trash.mkdir(exist_ok=True)
+    for entry in trash.iterdir():
+        _remove_tree(entry)
+
+
+def _move_aside(path: Path, trash: Path) -> Path:
+    """Move a database out of FDB's view in one rename, under a name of its own."""
+    moved = trash / f"{path.name}.{time.time_ns()}"
+    path.rename(moved)
+    return moved
 
 
 def _queued_databases(queue_dir: Path, warn: bool = True) -> set[str]:
@@ -243,7 +270,7 @@ def _still_idle(dasi_config: Path, database: dict, policy: dict) -> bool:
 
 
 def _wipe_unless_in_use(
-    dasi: Dasi,
+    trash: Path,
     dasi_config: Path,
     database: dict,
     policy: dict,
@@ -274,10 +301,11 @@ def _wipe_unless_in_use(
             logger.info("Kept, used since the scan: %s", path.name)
             return False
         logger.info("Wiping: %s", description)
-        _wipe(dasi, database)
-        return True
+        moved = _move_aside(path, trash)
     finally:
         lock.rmdir()
+    _remove_tree(moved)
+    return True
 
 
 def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool, queue_dir: Path | None = None) -> None:
@@ -290,7 +318,13 @@ def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool, queue_dir
             "0 < evict_to_percent < evict_above_percent <= refuse_above_percent <= 100"
         )
     cap = policy["cap_gb"] * GIB
+    trash = root / ".trash"
+    if do_it:
+        _prepare_trash(trash)
     used = _dir_size(root)
+    if not do_it and trash.is_dir() and any(trash.iterdir()):
+        logger.info("Would delete what earlier runs left in %s first", trash)
+        used -= _dir_size(trash)
     logger.info("Store: %.1f of its %.1f GiB cap (%.1f%%)", used / GIB, cap / GIB, used / cap * 100)
     if used <= cap * policy["evict_above_percent"] / 100:
         logger.info("Store at or below %s%% of its cap; nothing to delete.", policy["evict_above_percent"])
@@ -298,7 +332,6 @@ def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool, queue_dir
 
     target = cap * policy["evict_to_percent"] / 100
     refuse = cap * policy["refuse_above_percent"] / 100
-    dasi = Dasi(str(dasi_config))
     wiped = set()
 
     def wipe_down_to(mark: float, spare_queued: bool) -> None:
@@ -323,9 +356,9 @@ def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool, queue_dir
                 used -= size
             elif queue_dir is None:
                 logger.info("Wiping: %s", description)
-                _wipe(dasi, database)
+                _remove_tree(_move_aside(path, trash))
                 used = _dir_size(root)  # measured again, so that the stop counts what the wipe actually freed
-            elif _wipe_unless_in_use(dasi, dasi_config, database, policy, queue_dir, description, spare_queued):
+            elif _wipe_unless_in_use(trash, dasi_config, database, policy, queue_dir, description, spare_queued):
                 used = _dir_size(root)
             else:
                 continue

@@ -61,7 +61,7 @@ def store(tmp_path):
              f"--dasi-config={dasi_config}", f"--do-it={do_it}", *options],
             capture_output=True, text=True, check=False,
         )
-        return result.returncode, sorted(path.name for path in root.iterdir()), result.stderr
+        return result.returncode, sorted(path.name for path in root.iterdir() if path.name != ".trash"), result.stderr
 
     return run
 
@@ -116,7 +116,11 @@ def test_min_idle_days_0_spares_only_unrecorded_databases(store):
 
 
 def database_sizes(root):
-    return {path.name: sum(f.stat().st_size for f in path.rglob("*") if f.is_file()) for path in root.iterdir()}
+    return {
+        path.name: sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+        for path in root.iterdir()
+        if path.name != ".trash"
+    }
 
 
 def cap_outcome(sizes, cap, evict_to=0.70):
@@ -235,21 +239,21 @@ def test_queue_dir_must_exist_and_needs_cap_gb(store, tmp_path):
 @pytest.fixture
 def wipe_cold(store, tmp_path, caplog):
     """Scan the store as the cap does, then return a call that tries to wipe COLD, as scanned, under its lock."""
-    from pydasi import Dasi
-
     caplog.set_level(logging.INFO)
     retention = import_retention()
     dasi_config = tmp_path / "dasi.yml"
     policy = retention.DEFAULT_POLICY | {"min_idle_days": 7}
     [cold] = [d for d in retention._idle_databases(dasi_config, policy) if Path(d["location"]).name == COLD]
     (tmp_path / "queue").mkdir()
-    dasi = Dasi(str(dasi_config))
-    return lambda: retention._wipe_unless_in_use(dasi, dasi_config, cold, policy, tmp_path / "queue", COLD)
+    trash = tmp_path / "root" / ".trash"
+    trash.mkdir()
+    return lambda: retention._wipe_unless_in_use(trash, dasi_config, cold, policy, tmp_path / "queue", COLD)
 
 
 def test_cap_wipes_under_the_lock_and_releases_it(wipe_cold, tmp_path, caplog):
     assert wipe_cold()
     assert not (tmp_path / "root" / COLD).exists() and not any((tmp_path / "queue").iterdir())
+    assert not any((tmp_path / "root" / ".trash").iterdir())
     assert wipe_cold() and f"Gone since the scan: {COLD}" in caplog.text
     assert not any((tmp_path / "queue").iterdir())
 
@@ -302,6 +306,44 @@ def test_cap_wipes_queued_databases_only_down_to_the_refusal_mark(store, tmp_pat
     exit_code, remaining, _ = store("true", f"--queue-dir={queue}", min_idle_days=7, cap_gb=cap / 1024**3)
     assert remaining == [WARM, FRESH, UNKNOWN]
     assert exit_code == TARGET_OUT_OF_REACH
+
+
+def test_cap_moves_a_database_aside_before_deleting_it(store, tmp_path, monkeypatch):
+    retention = import_retention()
+    root = tmp_path / "root"
+    sizes = database_sizes(root)
+    files = sorted(path.name for path in (root / COLD).iterdir())
+    deleted, remove_tree = [], retention._remove_tree
+
+    def record_then_remove(path):
+        deleted.append((path, sorted(entry.name for entry in path.iterdir())))
+        remove_tree(path)
+
+    monkeypatch.setattr(retention, "_remove_tree", record_then_remove)
+    cap = (sum(sizes.values()) - sizes[COLD]) / 0.69  # wiping COLD alone reaches the lower mark
+    policy = retention.DEFAULT_POLICY | {"min_idle_days": 7, "cap_gb": cap / 1024**3}
+    retention._run_cap(root, tmp_path / "dasi.yml", policy, do_it=True)
+    [(moved, moved_files)] = deleted
+    assert moved.parent == root / ".trash"
+    assert moved.name.startswith(f"{COLD}.") and moved.name[len(COLD) + 1 :].isdigit()
+    assert moved_files == files
+    assert not (root / COLD).exists() and not any((root / ".trash").iterdir())
+
+
+def test_cap_deletes_what_a_stopped_run_left_in_trash_first(store, tmp_path):
+    root = tmp_path / "root"
+    sizes = database_sizes(root)
+    cap = sum(sizes.values()) / 0.80  # the databases alone stay below the upper mark, with the leftover above it
+    leftover = root / ".trash" / f"{COLD}.1"
+    leftover.mkdir(parents=True)
+    (leftover / "toc").write_bytes(b"x" * round(0.10 * cap))
+    exit_code, _, log = store("false", min_idle_days=7, cap_gb=cap / 1024**3)
+    assert exit_code == 0 and "Would delete what earlier runs left" in log and "Would wipe" not in log
+    assert leftover.is_dir()
+    exit_code, remaining, log = store("true", min_idle_days=7, cap_gb=cap / 1024**3)
+    assert exit_code == 0 and "Wiping" not in log
+    assert remaining == [COLD, WARM, FRESH, UNKNOWN]
+    assert not any((root / ".trash").iterdir())
 
 
 def test_without_min_free_percent_nothing_is_wiped(store):

@@ -128,8 +128,8 @@ The workflow:
 2. **Threshold check**: Report disk usage; stop when free space is already at or above `min_free_percent`. With `cap_gb`, report the store's size instead, and stop when it is at or below `evict_above_percent` of the cap
 3. **Access scan**: Read each database's last read and write times with `fdb-last-access --all --json`
 4. **Selection**: Drop databases accessed within `min_idle_days` (or `min_idle_hours`) and databases with no recorded access, then choose the least recently used (the later of last read and last write), sizing each with `fdb-stats`, until the free-space target is met or `delete_size_gb` is reached, whichever comes first. With `cap_gb`, each is sized by adding up its files, and selection stops once the store is at `evict_to_percent` of the cap
-5. **Dry-run inspection**: Report each selected database, its size, its idle time and the projected free space without modifying anything
-6. **Confirmed deletion**: Wipe the selected databases through DASI only when `--do-it=true` is supplied
+5. **Dry-run inspection**: Report each selected database, its size, its idle time and the projected free space without modifying anything. With `cap_gb`, also report what earlier runs left in `.trash`, which a real run deletes first
+6. **Confirmed deletion**: Wipe the selected databases through DASI only when `--do-it=true` is supplied. With `cap_gb`, each leaves the store in one rename into `.trash` in the store root, which FDB does not read as a database, and is deleted there, so a new reader or a stopped run finds it whole or gone; a run first deletes what earlier runs left in `.trash`, which counts towards the store until then
 
 ```bash
 # Dry run
@@ -161,7 +161,7 @@ Exit codes:
 
 #### Operational Considerations
 
-Without `--queue-dir`, retention is designed to run as a **blocking scheduled task**, a maintenance window with no ingest or stage activity, because the access times are read before the wipes and a read in between would not be seen. With `--queue-dir` it can run beside ingestion and staging, since it reads a database's last use again under that database's lock. FDB only allows a database's owner to wipe it, so retention must run as the same user as ingest. FDB updates a timestamp at most once an hour within one process (`FDB_ACCESS_TIMESTAMP_GRANULARITY`), which is immaterial at the scale of `min_idle_days`. In hours it is not: a process that lives longer than an hour records its reads of a database at most hourly, so keep `min_idle_hours` above 1 or lower the granularity.
+Without `--queue-dir`, retention is designed to run as a **blocking scheduled task**, a maintenance window with no ingest or stage activity, because the access times are read before the wipes and a read in between would not be seen. With `--queue-dir` it can run beside ingestion and staging, since it reads a database's last use again under that database's lock. FDB only allows a database's owner to wipe it, so retention must run as the same user as ingest. With `cap_gb`, the rename needs write access to the store root and to the database's folder instead, which the ingest user has. FDB updates a timestamp at most once an hour within one process (`FDB_ACCESS_TIMESTAMP_GRANULARITY`), which is immaterial at the scale of `min_idle_days`. In hours it is not: a process that lives longer than an hour records its reads of a database at most hourly, so keep `min_idle_hours` above 1 or lower the granularity.
 
 ---
 
