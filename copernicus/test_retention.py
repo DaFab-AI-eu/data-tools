@@ -66,28 +66,22 @@ def store(tmp_path):
 
 
 TARGET_OUT_OF_REACH = 3
+STORE_FULL = 75
+ONE_BYTE_CAP = "0.000000001"
 COLD = "cdse:s2a:sentinel-2-l2a:msil2a:202503:t32ulb"
 WARM = "cdse:s2b:sentinel-2-l2a:msil2a:202504:t32ulb"
 FRESH = "cdse:s2c:sentinel-2-l2a:msil2a:202505:t32ulb"
 UNKNOWN = "cdse:s2c:sentinel-2-l2a:msil2a:202506:t32ulb"
 
 
-def test_delete_size_stops_after_the_least_recently_used_database(store):
-    exit_code, remaining, log = store(do_it="true", min_free_percent=100, min_idle_days=7, delete_size_gb="0.000001")
-    assert exit_code == 0
-    assert remaining == [WARM, FRESH, UNKNOWN]
-    assert f"Wiping: {COLD}" in log
-
-
 def test_never_wipes_recently_accessed_or_unrecorded_databases(store):
-    exit_code, remaining, log = store(do_it="true", min_free_percent=100, min_idle_days=7)
-    assert exit_code == TARGET_OUT_OF_REACH
+    _, remaining, log = store(do_it="true", cap_gb=ONE_BYTE_CAP, min_idle_days=7)
     assert remaining == [FRESH, UNKNOWN]
     assert log.index(f"Wiping: {COLD}") < log.index(f"Wiping: {WARM}")
 
 
 def test_min_idle_days_defaults_to_30(store):
-    _, remaining, _ = store(do_it="true", min_free_percent=100)
+    _, remaining, _ = store(do_it="true", cap_gb=ONE_BYTE_CAP)
     assert remaining == [FRESH, UNKNOWN]
 
 
@@ -100,14 +94,14 @@ def test_min_idle_hours_replaces_min_idle_days(store, tmp_path):
     )
     for name in ("read.timestamp", "write.timestamp"):  # fdb-touch recorded UNKNOWN too; it stays unrecorded
         (tmp_path / "root" / UNKNOWN / name).unlink()
-    _, remaining, _ = store(do_it="true", min_free_percent=100, min_idle_days=7, min_idle_hours=3.5)
+    _, remaining, _ = store(do_it="true", cap_gb=ONE_BYTE_CAP, min_idle_days=7, min_idle_hours=3.5)
     assert remaining == [FRESH, UNKNOWN]
-    _, remaining, _ = store(do_it="true", min_free_percent=100, min_idle_days=7, min_idle_hours=2.5)
+    _, remaining, _ = store(do_it="true", cap_gb=ONE_BYTE_CAP, min_idle_days=7, min_idle_hours=2.5)
     assert remaining == [UNKNOWN]
 
 
 def test_min_idle_days_0_spares_only_unrecorded_databases(store):
-    _, remaining, _ = store(do_it="true", min_free_percent=100, min_idle_days=0)
+    _, remaining, _ = store(do_it="true", cap_gb=ONE_BYTE_CAP, min_idle_days=0)
     assert remaining == [UNKNOWN]
 
 
@@ -151,6 +145,12 @@ def test_cap_that_idle_databases_cannot_meet_exits_3(store, tmp_path):
     assert remaining == [FRESH, UNKNOWN]
 
 
+def test_store_that_stays_above_its_top_mark_exits_75(store):
+    exit_code, remaining, _ = store(do_it="true", min_idle_days=7, cap_gb=ONE_BYTE_CAP)
+    assert exit_code == STORE_FULL
+    assert remaining == [FRESH, UNKNOWN]
+
+
 def test_cap_dry_run_wipes_nothing(store, tmp_path):
     sizes = database_sizes(tmp_path / "root")
     _, remaining, log = store(do_it="false", min_idle_days=7, cap_gb=sum(sizes.values()) / 0.90 / 1024**3)
@@ -159,7 +159,13 @@ def test_cap_dry_run_wipes_nothing(store, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "settings", [{"cap_gb": 0}, {"cap_gb": 1, "evict_to_percent": 85}, {"cap_gb": 1, "evict_above_percent": 101}]
+    "settings",
+    [
+        {"cap_gb": 0},
+        {"cap_gb": 1, "evict_to_percent": 85},
+        {"cap_gb": 1, "evict_above_percent": 96},
+        {"cap_gb": 1, "refuse_above_percent": 101},
+    ],
 )
 def test_cap_refuses_settings_it_cannot_keep(store, settings):
     exit_code, remaining, log = store(do_it="true", min_idle_days=7, **settings)
@@ -167,14 +173,7 @@ def test_cap_refuses_settings_it_cannot_keep(store, settings):
     assert remaining == [COLD, WARM, FRESH, UNKNOWN]
 
 
-def test_without_min_free_percent_nothing_is_wiped(store):
+def test_without_a_cap_nothing_is_wiped(store):
     exit_code, remaining, _ = store(do_it="true")
     assert exit_code == 0
     assert remaining == [COLD, WARM, FRESH, UNKNOWN]
-
-
-def test_dry_run_wipes_nothing(store):
-    exit_code, remaining, log = store(do_it="false", min_free_percent=100, min_idle_days=7)
-    assert exit_code == TARGET_OUT_OF_REACH
-    assert remaining == [COLD, WARM, FRESH, UNKNOWN]
-    assert f"Would wipe: {COLD}" in log

@@ -111,23 +111,22 @@ Metadata retrieval is mandatory, while asset retrieval is optional and selective
 
 ### 2.4 Retention Operation
 
-Retention provides capacity- and usage-driven lifecycle control for the DASI store. Each FDB database under the store root holds the products acquired in one month, for Sentinel-2 in one tile, and is the unit retention removes. FDB (from DASI 0.3.3) records when each database was last read and last written: a DASI `retrieve`, as used by staging, counts as a read and archiving as a write, while a `list`, as used by ingest's duplicate checks, counts as neither. The policy is read from `retention.yml`. Every setting is optional, and so is the file: with no file or no settings, retention does nothing.
+Retention provides capacity- and usage-driven lifecycle control for the DASI store. Each FDB database under the store root holds the products acquired in one month, for Sentinel-2 in one tile, and is the unit retention removes. FDB (from DASI 0.3.3) records when each database was last read and last written: a DASI `retrieve`, as used by staging, counts as a read and archiving as a write, while a `list`, as used by ingest's duplicate checks, counts as neither. The policy is read from `retention.yml`. Every setting is optional, and so is the file: without `cap_gb`, retention does nothing.
 
-- `min_free_percent`: optional; retention acts only when free disk space is below this, and wipes until it is met again. 0 or omitted disables retention
+- `cap_gb`: optional; keep the store's own size under this cap, measured by adding up the files under its root, so that it also suits a store that shares its file system with other data. Databases with no recorded access count towards the cap but are never wiped, so a store written before DASI 0.3.3 must be cleared or re-archived before it is capped
+- `evict_above_percent`: default 85; retention acts above this share of the cap
+- `evict_to_percent`: default 70; it wipes down to this share. Retention refuses to run unless `0 < evict_to_percent < evict_above_percent <= refuse_above_percent <= 100`
+- `refuse_above_percent`: default 95; retention exits 75 while the store stays above this share after wiping every idle database, so that writers can wait
 - `min_idle_days`: optional, default 30; databases read or written within this many days are never wiped. 0 removes the floor
 - `min_idle_hours`: optional; the same floor in hours, which replaces `min_idle_days` when set, for a store that fills within days
-- `delete_size_gb`: optional; a run stops once this many GiB have been wiped in total. Omit for no limit
-- `cap_gb`: optional; keep the store's own size under this cap instead of watching free space, for a store that shares its file system with other data. The store is measured by adding up the files under its root, and `min_free_percent` and `delete_size_gb` do not apply. Databases with no recorded access count towards the cap but are never wiped, so a store written before DASI 0.3.3 must be cleared or re-archived before it is capped
-- `evict_above_percent`: default 85; with `cap_gb`, retention acts above this share of the cap
-- `evict_to_percent`: default 70; with `cap_gb`, it wipes down to this share. Retention refuses to run unless `0 < evict_to_percent < evict_above_percent <= 100`
 
 The workflow:
 
 1. **Store validation**: Confirm that the store root exists
-2. **Threshold check**: Report disk usage; stop when free space is already at or above `min_free_percent`. With `cap_gb`, report the store's size instead, and stop when it is at or below `evict_above_percent` of the cap
+2. **Threshold check**: Report the store's size; stop when it is at or below `evict_above_percent` of the cap
 3. **Access scan**: Read each database's last read and write times with `fdb-last-access --all --json`
-4. **Selection**: Drop databases accessed within `min_idle_days` (or `min_idle_hours`) and databases with no recorded access, then choose the least recently used (the later of last read and last write), sizing each with `fdb-stats`, until the free-space target is met or `delete_size_gb` is reached, whichever comes first. With `cap_gb`, each is sized by adding up its files, and selection stops once the store is at `evict_to_percent` of the cap
-5. **Dry-run inspection**: Report each selected database, its size, its idle time and the projected free space without modifying anything
+4. **Selection**: Drop databases accessed within `min_idle_days` (or `min_idle_hours`) and databases with no recorded access, then choose the least recently used (the later of last read and last write), sizing each with `fdb-stats`, until the store is at `evict_to_percent` of the cap
+5. **Dry-run inspection**: Report each selected database, its size, its idle time and the projected store size without modifying anything
 6. **Confirmed deletion**: Wipe the selected databases through DASI only when `--do-it=true` is supplied
 
 ```bash
@@ -147,14 +146,15 @@ Exit codes:
 
 | Code | Meaning |
 |---|---|
-| 0 | Success. Either there was already enough free space, or retention wiped enough to reach `min_free_percent`, or it wiped as much as `delete_size_gb` allows in one run |
+| 0 | Success. Either no cap is set, or the store was at or below `evict_above_percent` of its cap, or retention wiped it down to `evict_to_percent` |
 | 1 | Retention could not run: the store root or a config file is missing, the cap settings are invalid, or FDB or DASI reported an error |
 | 2 | Invalid command-line arguments |
-| 3 | Retention cannot free enough space: every database idle for `min_idle_days` has been wiped (or, in a dry run, would be) and free space is still below `min_free_percent`, or, with `cap_gb`, the store is still above `evict_to_percent` of its cap |
+| 3 | Retention cannot free enough space: every database idle for `min_idle_days` has been wiped (or, in a dry run, would be) and the store is still above `evict_to_percent` of its cap |
+| 75 | The store stays above `refuse_above_percent` of its cap, so writes should wait |
 
-#### Operational Considerations
+Retention can run beside ingestion and staging: FDB locks a database only while it is wiping it, and every other database stays readable and writable. A stage that fails, or finds a product or an asset missing, is a cache miss: ingest the product again, then stage it. With ingestion, staging or retention on more than one node over NFS, the store needs DASI 0.3.4.
 
-Retention is designed to run as a **blocking scheduled task**, a maintenance window with no ingest or stage activity, because the access times are read before the wipes and a read in between would not be seen. FDB only allows a database's owner to wipe it, so retention must run as the same user as ingest. FDB updates a timestamp at most once an hour within one process (`FDB_ACCESS_TIMESTAMP_GRANULARITY`), which is immaterial at the scale of `min_idle_days`. In hours it is not: a process that lives longer than an hour records its reads of a database at most hourly, so keep `min_idle_hours` above 1 or lower the granularity.
+FDB only allows a database's owner to wipe it, so retention must run as the same user as ingest. FDB updates a timestamp at most once an hour within one process (`FDB_ACCESS_TIMESTAMP_GRANULARITY`), which is immaterial at the scale of `min_idle_days`. In hours it is not: a process that lives longer than an hour records its reads of a database at most hourly, so keep `min_idle_hours` above 1 or lower the granularity.
 
 ---
 

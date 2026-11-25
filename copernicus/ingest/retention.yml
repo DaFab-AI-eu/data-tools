@@ -1,11 +1,9 @@
-# Retention policy for the DASI store. Every setting is optional.
-# When free disk space is below min_free_percent, retention wipes whole databases, longest
-# idle first (last read or write, as recorded by FDB), until the target is met.
-# Databases with no recorded access are never wiped.
-min_free_percent: 0      # 0 or omitted: disabled. e.g. 20 wipes while free disk is below 20%
-min_idle_days: 30        # default 30: never wipe databases read or written within this many days
-# min_idle_hours: 2      # optional: the same in hours, replacing min_idle_days, for a store that fills within days
-delete_size_gb: 5        # default unlimited: stop a run once this many GiB have been wiped
-# cap_gb: 1024           # optional: keep the store's own size under this cap instead of watching free space
-# evict_above_percent: 85  # with cap_gb: wipe above this share of the cap,
+# Retention policy for the DASI store. Every setting is optional; without cap_gb retention does nothing.
+# Above evict_above_percent of the cap, retention wipes whole databases, longest idle first (last read
+# or write, as recorded by FDB), down to evict_to_percent. Databases with no recorded access are never wiped.
+# cap_gb: 1024             # keep the store's own size, the files under its root, under this many GiB
+min_idle_days: 30          # default 30: never wipe databases read or written within this many days
+# min_idle_hours: 2        # optional: the same in hours, replacing min_idle_days, for a store that fills within days
+# evict_above_percent: 85  # wipe above this share of the cap,
 # evict_to_percent: 70     # down to this share
+# refuse_above_percent: 95 # exit 75 while the store stays above this share, so writers can wait

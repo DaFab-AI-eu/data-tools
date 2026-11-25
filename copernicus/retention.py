@@ -3,20 +3,19 @@
 A database (e.g. /data/root/cdse:s2a:sentinel-2-l2a:msil2a:202503:t32ulb) holds the products
 acquired in one month: for Sentinel-2, in one tile.
 
-Does nothing unless free disk space is below min_free_percent (default 0: disabled). It
-then wipes databases, longest idle first, until their sizes add up to the target.
+Keeps the store's own size under cap_gb, and does nothing without it. It adds up the files under
+the store root and, above evict_above_percent of the cap (default 85), wipes databases, longest
+idle first, down to evict_to_percent (default 70).
     min_idle_days (default 30): never wipe databases read or written this recently
     min_idle_hours (optional): the same in hours; when set, it replaces min_idle_days
-    delete_size_gb (default unlimited): stop a run once this much has been wiped
 Access times and sizes come from FDB. Databases with no recorded access are never wiped.
 
-With cap_gb set, retention keeps the store's own size under that cap instead, for a store that
-shares its file system with other data, where free space says nothing about the store. It adds up
-the files under the store root and, above evict_above_percent of the cap (default 85), wipes
-databases, longest idle first, down to evict_to_percent (default 70).
+Retention can run beside ingestion and staging: FDB locks a database for as long as it is wiping it,
+so archiving into it fails and reads find nothing, while every other database stays in use.
 
-Exits 3 if free space would still be below the target, or the store above evict_to_percent of its
-cap, after wiping every idle database.
+Exits 3 if the store would still be above evict_to_percent of its cap after wiping every idle
+database. Exits 75 instead while the store stays above refuse_above_percent of its cap (default 95),
+so that writers can wait.
 
 --clear-all wipes everything under the store root, ignoring the policy. Without
 --do-it=true every mode is a dry run.
@@ -31,7 +30,6 @@ Example usage:
 import argparse
 import json
 import logging
-import math
 import os
 import re
 import shutil
@@ -49,14 +47,14 @@ logger = logging.getLogger(__name__)
 GIB = 1024**3
 SECONDS_PER_DAY = 86400
 EXIT_TARGET_OUT_OF_REACH = 3
+EXIT_STORE_FULL = 75
 DEFAULT_POLICY = {
-    "min_free_percent": 0,
     "min_idle_days": 30,
     "min_idle_hours": None,
-    "delete_size_gb": math.inf,
     "cap_gb": None,
     "evict_above_percent": 85,
     "evict_to_percent": 70,
+    "refuse_above_percent": 95,
 }
 
 __copyright__ = "Copyright 2025, ECMWF"
@@ -142,26 +140,15 @@ def _dir_size(path: Path) -> int:
     return total
 
 
-def _run_retention(root: Path, dasi_config: Path, policy: dict[str, float], do_it: bool) -> None:
-    usage = shutil.disk_usage(root)
-    target_free = usage.total * policy["min_free_percent"] / 100
-    delete_size = policy["delete_size_gb"] * GIB
+def _wipe_idle(dasi_config: Path, policy: dict, to_free: float, do_it: bool) -> int:
+    """Wipe databases, longest idle first, until their sizes add up to to_free bytes. Returns the bytes wiped.
 
-    logger.info(
-        "Free space: %.1f of %.1f GiB (%.1f%%), target %.1f%%",
-        usage.free / GIB,
-        usage.total / GIB,
-        usage.free / usage.total * 100,
-        policy["min_free_percent"],
-    )
-    if usage.free >= target_free:
-        logger.info("Free space above threshold; nothing to delete.")
-        return
-
+    FDB locks a database for as long as it is wiping it: archiving into it fails, and reads find nothing.
+    """
     dasi = Dasi(str(dasi_config))
     freed = 0
     for database in _idle_databases(dasi_config, policy):
-        if usage.free + freed >= target_free or freed >= delete_size:
+        if freed >= to_free:
             break
         key = _full_date_key(database["key"])
         stats = subprocess.check_output(
@@ -181,23 +168,20 @@ def _run_retention(root: Path, dasi_config: Path, policy: dict[str, float], do_i
             for element in dasi.wipe({k: [v] for k, v in key.items()}, doit=True):
                 logger.debug("%s", element)
         freed += size
-
-    logger.info("Freeing %.1f GiB (projected free %.1f%%)", freed / GIB, (usage.free + freed) / usage.total * 100)
     if not do_it:
         logger.info("Dry run: pass --do-it=true to wipe these databases.")
-    if usage.free + freed < target_free and freed < delete_size:
-        logger.error("No idle databases left to wipe; free space stays below the target.")
-        sys.exit(EXIT_TARGET_OUT_OF_REACH)
-
-
-def _wipe(dasi: Dasi, database: dict) -> None:
-    for element in dasi.wipe({k: [v] for k, v in _full_date_key(database["key"]).items()}, doit=True):
-        logger.debug("%s", element)
+    return freed
 
 
 def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool) -> None:
-    if not policy["cap_gb"] > 0 or not 0 < policy["evict_to_percent"] < policy["evict_above_percent"] <= 100:
-        raise SystemExit("Invalid cap: cap_gb must be above 0, and 0 < evict_to_percent < evict_above_percent <= 100")
+    if not (
+        policy["cap_gb"] > 0
+        and 0 < policy["evict_to_percent"] < policy["evict_above_percent"] <= policy["refuse_above_percent"] <= 100
+    ):
+        raise SystemExit(
+            "Invalid cap: cap_gb must be above 0, and "
+            "0 < evict_to_percent < evict_above_percent <= refuse_above_percent <= 100"
+        )
     cap = policy["cap_gb"] * GIB
     used = _dir_size(root)
     logger.info("Store: %.1f of its %.1f GiB cap (%.1f%%)", used / GIB, cap / GIB, used / cap * 100)
@@ -206,24 +190,14 @@ def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool) -> None:
         return
 
     target = cap * policy["evict_to_percent"] / 100
-    dasi = Dasi(str(dasi_config))
-    for database in _idle_databases(dasi_config, policy):
-        if used <= target:
-            break
-        path = Path(database["location"])
-        size = _dir_size(path)
-        description = f"{path.name} [{size / GIB:.1f} GiB, idle {database['age'] / 3600:.1f} h]"
-        if not do_it:
-            logger.info("Would wipe: %s", description)
-            used -= size
-        else:
-            logger.info("Wiping: %s", description)
-            _wipe(dasi, database)
-            used = _dir_size(root)  # measured again, so that the stop counts what the wipe actually freed
-
-    logger.info("Store now %.1f GiB (%.1f%% of its cap)", used / GIB, used / cap * 100)
-    if not do_it:
-        logger.info("Dry run: pass --do-it=true to wipe these databases.")
+    used -= _wipe_idle(dasi_config, policy, used - target, do_it)
+    logger.info("Store after wiping: %.1f GiB (%.1f%% of its cap)", used / GIB, used / cap * 100)
+    if used > cap * policy["refuse_above_percent"] / 100:
+        logger.error(
+            "No idle databases left to wipe; the store stays above %s%% of its cap: refusing writes.",
+            policy["refuse_above_percent"],
+        )
+        sys.exit(EXIT_STORE_FULL)
     if used > target:
         logger.error(
             "No idle databases left to wipe; the store stays above %s%% of its cap.", policy["evict_to_percent"]
@@ -263,10 +237,10 @@ def main() -> None:
     else:
         settings = yaml.safe_load(args.config.read_text()) if args.config.is_file() else None
         policy = DEFAULT_POLICY | (settings or {})
-        if policy["cap_gb"] is not None:
-            _run_cap(args.root, args.dasi_config, policy, do_it)
+        if policy["cap_gb"] is None:
+            logger.info("No cap_gb set; nothing to delete.")
         else:
-            _run_retention(args.root, args.dasi_config, policy, do_it)
+            _run_cap(args.root, args.dasi_config, policy, do_it)
 
 
 if __name__ == "__main__":
