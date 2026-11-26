@@ -152,7 +152,7 @@ Exit codes:
 | 3 | Retention cannot free enough space: every database idle for `min_idle_days` has been wiped (or, in a dry run, would be) and the store is still above `evict_to_percent` of its cap |
 | 75 | The store stays above `refuse_above_percent` of its cap, so writes should wait |
 
-Retention can run beside ingestion and staging: FDB locks a database only while it is wiping it, and every other database stays readable and writable. A stage that fails, or finds a product or an asset missing, is a cache miss: ingest the product again, then stage it. With ingestion, staging or retention on more than one node over NFS, the store needs DASI 0.3.4.
+Retention can run beside ingestion and staging: FDB locks a database only while it is wiping it, and every other database stays readable and writable. The wipe removes everything in the database's folder, including files a killed writer left behind without flushing; an ingestion that has archived to that database but not yet flushed fails and is retried. A database left locked by a killed retention is wiped by the next run that evicts. A stage that fails, or finds a product or an asset missing, is a cache miss: ingest the product again, then stage it. With ingestion, staging or retention on more than one node over NFS, the store needs DASI 0.3.4.
 
 FDB only allows a database's owner to wipe it, so retention must run as the same user as ingest. FDB updates a timestamp at most once an hour within one process (`FDB_ACCESS_TIMESTAMP_GRANULARITY`), which is immaterial at the scale of `min_idle_days`. In hours it is not: a process that lives longer than an hour records its reads of a database at most hourly, so keep `min_idle_hours` above 1 or lower the granularity.
 

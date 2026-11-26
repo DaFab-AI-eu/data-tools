@@ -165,7 +165,7 @@ def _wipe_idle(dasi_config: Path, policy: dict, to_free: float, do_it: bool) -> 
             database["age"] / SECONDS_PER_DAY,
         )
         if do_it:
-            for element in dasi.wipe({k: [v] for k, v in key.items()}, doit=True):
+            for element in dasi.wipe({k: [v] for k, v in key.items()}, doit=True, all=True):
                 logger.debug("%s", element)
         freed += size
     if not do_it:

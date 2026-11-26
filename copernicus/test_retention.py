@@ -1,5 +1,6 @@
 """End to end against FDB access timestamps and a real store: runs in the DASI image."""
 
+import json
 import shutil
 import subprocess
 import sys
@@ -135,6 +136,33 @@ def test_cap_wipes_nothing_below_its_upper_mark(store, tmp_path):
     exit_code, remaining, _ = store(do_it="true", min_idle_days=7, cap_gb=sum(sizes.values()) / 0.80 / 1024**3)
     assert exit_code == 0
     assert remaining == [COLD, WARM, FRESH, UNKNOWN]
+
+
+ARCHIVE_WITHOUT_FLUSHING = """
+import json, os, sys
+from pydasi import Dasi
+
+dasi = Dasi(sys.argv[1])
+dasi.archive(json.loads(sys.argv[2]), b"y" * 1024)
+os._exit(0)
+"""
+
+
+def test_a_writer_killed_before_its_flush_does_not_stop_retention(store, tmp_path):
+    cold = tmp_path / "root" / COLD
+    before = set(cold.glob("*.data"))
+    product = s2_key("s2a", "2025-03-28", "b02")
+    subprocess.run(
+        [sys.executable, "-c", ARCHIVE_WITHOUT_FLUSHING, str(tmp_path / "dasi.yml"), json.dumps(product)], check=True
+    )
+    assert len(set(cold.glob("*.data")) - before) == 1
+    subprocess.run(
+        ["fdb-touch", f"--config={tmp_path / 'dasi.yml'}", "--read", "--write", "--raw", "--minimum-keys=",
+         "--time=20260101", "source=cdse,mission=s2a"],
+        check=True, capture_output=True,
+    )
+    _, remaining, _ = store(do_it="true", cap_gb=ONE_BYTE_CAP, min_idle_days=7)
+    assert remaining == [FRESH, UNKNOWN]
 
 
 def test_cap_that_idle_databases_cannot_meet_exits_3(store, tmp_path):
