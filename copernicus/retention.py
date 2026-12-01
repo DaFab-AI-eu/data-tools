@@ -8,10 +8,12 @@ the store root and, above evict_above_percent of the cap (default 85), wipes dat
 idle first, down to evict_to_percent (default 70).
     min_idle_days (default 30): never wipe databases read or written this recently
     min_idle_hours (optional): the same in hours; when set, it replaces min_idle_days
-Access times and sizes come from FDB. Databases with no recorded access are never wiped.
+Access times come from FDB. Databases with no recorded access are never wiped.
 
 Retention can run beside ingestion and staging: FDB locks a database for as long as it is wiping it,
-so archiving into it fails and reads find nothing, while every other database stays in use.
+so archiving into it fails and reads find nothing, while every other database stays in use. Eviction
+leaves a locked database to the wipe that locked it and counts it as freed. A wipe that is killed leaves
+its database locked: --wipe-locked wipes every locked database first, for the run after one that was killed.
 
 Exits 3 if the store would still be above evict_to_percent of its cap after wiping every idle
 database. Exits 75 instead while the store stays above refuse_above_percent of its cap (default 95),
@@ -31,7 +33,6 @@ import argparse
 import json
 import logging
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -40,12 +41,13 @@ from pathlib import Path
 
 import yaml
 from logging_setup import setup_logging
-from pydasi import Dasi
+from pydasi import Dasi, DASIException
 
 logger = logging.getLogger(__name__)
 
 GIB = 1024**3
 SECONDS_PER_DAY = 86400
+FDB_LOCKS = ("archive.lock", "retrieve.lock", "list.lock")
 EXIT_TARGET_OUT_OF_REACH = 3
 EXIT_STORE_FULL = 75
 DEFAULT_POLICY = {
@@ -93,6 +95,11 @@ def _parse_arguments() -> argparse.Namespace:
         help="Wipe everything under the store root, ignoring the retention policy.",
     )
     arg_parser.add_argument(
+        "--wipe-locked",
+        action="store_true",
+        help="First wipe every locked database, as a killed wipe leaves them: for the run after one that was killed.",
+    )
+    arg_parser.add_argument(
         "--verbose",
         action="store_true",
         help="Enable verbose output",
@@ -116,14 +123,39 @@ def _older_than(policy: dict) -> str:
     return f"{round(seconds)}s"
 
 
+def _databases(dasi_config: Path, *options: str) -> list[dict]:
+    """The store's databases as fdb-last-access reports them."""
+    command = ["fdb-last-access", f"--config={dasi_config}", "--all", "--json", *options]
+    return json.loads(subprocess.check_output(command))
+
+
 def _idle_databases(dasi_config: Path, policy: dict) -> list[dict]:
-    """The databases idle longer than the policy's floor, as fdb-last-access reports them, longest idle first."""
-    idle = json.loads(
-        subprocess.check_output(
-            ["fdb-last-access", f"--config={dasi_config}", "--all", "--json", f"--older-than={_older_than(policy)}"]
-        )
-    )
+    """The databases idle longer than the policy's floor, longest idle first."""
+    idle = _databases(dasi_config, f"--older-than={_older_than(policy)}")
     return sorted(idle, key=lambda database: database["age"], reverse=True)
+
+
+def _locked(database: Path) -> bool:
+    """Whether FDB holds the database locked, as it does for as long as a wipe lasts."""
+    return any((database / name).exists() for name in FDB_LOCKS)
+
+
+def _wipe(dasi_config: Path, key: dict[str, str]) -> None:
+    request = {k: [v] for k, v in _full_date_key(key).items()}
+    try:
+        for element in Dasi(str(dasi_config)).wipe(request, doit=True, all=True):
+            logger.debug("%s", element)
+    except DASIException as error:
+        logger.warning("Could not wipe %s: %s", ":".join(key.values()), error)
+
+
+def _wipe_locked(dasi_config: Path, do_it: bool) -> None:
+    """Wipe the locked databases: what a killed wipe leaves."""
+    for database in _databases(dasi_config):
+        if _locked(Path(database["location"])):
+            logger.info("%s: %s [locked]", "Wiping" if do_it else "Would wipe", ":".join(database["key"].values()))
+            if do_it:
+                _wipe(dasi_config, database["key"])
 
 
 def _dir_size(path: Path) -> int:
@@ -141,39 +173,38 @@ def _dir_size(path: Path) -> int:
 
 
 def _wipe_idle(dasi_config: Path, policy: dict, to_free: float, do_it: bool) -> int:
-    """Wipe databases, longest idle first, until their sizes add up to to_free bytes. Returns the bytes wiped.
+    """Wipe databases, longest idle first, until what that frees adds up to to_free bytes. Returns those bytes.
 
-    FDB locks a database for as long as it is wiping it: archiving into it fails, and reads find nothing.
+    A database that another retention is wiping counts as freed, so that concurrent runs do not each go on to the
+    next one. A wipe that fails frees only what it removed.
     """
-    dasi = Dasi(str(dasi_config))
     freed = 0
     for database in _idle_databases(dasi_config, policy):
         if freed >= to_free:
             break
-        key = _full_date_key(database["key"])
-        stats = subprocess.check_output(
-            ["fdb-stats", f"--config={dasi_config}", "--raw", "--minimum-keys=", ",".join(f"{k}={v}" for k, v in key.items())],
-            text=True,
-        )
-        [total] = re.findall(r"^Total size\s*: ([\d,]+)", stats, re.MULTILINE)
-        size = int(total.replace(",", ""))
-        logger.info(
-            "%s: %s [%.1f GiB, idle %.1f days]",
-            "Wiping" if do_it else "Would wipe",
-            ":".join(database["key"].values()),
-            size / GIB,
-            database["age"] / SECONDS_PER_DAY,
-        )
-        if do_it:
-            for element in dasi.wipe({k: [v] for k, v in key.items()}, doit=True, all=True):
-                logger.debug("%s", element)
+        location = Path(database["location"])
+        size = _dir_size(location)
+        name = ":".join(database["key"].values())
+        if _locked(location):
+            logger.info("Leaving %s to the wipe that locked it [%.1f GiB]", name, size / GIB)
+        else:
+            logger.info(
+                "%s: %s [%.1f GiB, idle %.1f days]",
+                "Wiping" if do_it else "Would wipe",
+                name,
+                size / GIB,
+                database["age"] / SECONDS_PER_DAY,
+            )
+            if do_it:
+                _wipe(dasi_config, database["key"])
+                size -= _dir_size(location)
         freed += size
     if not do_it:
         logger.info("Dry run: pass --do-it=true to wipe these databases.")
     return freed
 
 
-def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool) -> None:
+def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool, wipe_locked: bool) -> None:
     if not (
         policy["cap_gb"] > 0
         and 0 < policy["evict_to_percent"] < policy["evict_above_percent"] <= policy["refuse_above_percent"] <= 100
@@ -182,6 +213,8 @@ def _run_cap(root: Path, dasi_config: Path, policy: dict, do_it: bool) -> None:
             "Invalid cap: cap_gb must be above 0, and "
             "0 < evict_to_percent < evict_above_percent <= refuse_above_percent <= 100"
         )
+    if wipe_locked:
+        _wipe_locked(dasi_config, do_it)
     cap = policy["cap_gb"] * GIB
     used = _dir_size(root)
     logger.info("Store: %.1f of its %.1f GiB cap (%.1f%%)", used / GIB, cap / GIB, used / cap * 100)
@@ -240,7 +273,7 @@ def main() -> None:
         if policy["cap_gb"] is None:
             logger.info("No cap_gb set; nothing to delete.")
         else:
-            _run_cap(args.root, args.dasi_config, policy, do_it)
+            _run_cap(args.root, args.dasi_config, policy, do_it, args.wipe_locked)
 
 
 if __name__ == "__main__":

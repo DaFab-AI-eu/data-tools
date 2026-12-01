@@ -54,11 +54,11 @@ def store(tmp_path):
 
     policy = tmp_path / "retention.yml"
 
-    def run(do_it, **settings):
+    def run(do_it, *options, **settings):
         policy.write_text("".join(f"{name}: {value}\n" for name, value in settings.items()))
         result = subprocess.run(
             [sys.executable, str(RETENTION), f"--root={root}", f"--config={policy}",
-             f"--dasi-config={dasi_config}", f"--do-it={do_it}"],
+             f"--dasi-config={dasi_config}", f"--do-it={do_it}", *options],
             capture_output=True, text=True, check=False,
         )
         return result.returncode, sorted(path.name for path in root.iterdir()), result.stderr
@@ -136,6 +136,45 @@ def test_cap_wipes_nothing_below_its_upper_mark(store, tmp_path):
     exit_code, remaining, _ = store(do_it="true", min_idle_days=7, cap_gb=sum(sizes.values()) / 0.80 / 1024**3)
     assert exit_code == 0
     assert remaining == [COLD, WARM, FRESH, UNKNOWN]
+
+
+def lock(tmp_path, mission):
+    """Lock a mission's databases as a wipe does when it starts, and as it leaves them when it is killed."""
+    subprocess.run(
+        ["fdb-lock", f"--config={tmp_path / 'dasi.yml'}", "--archive", "--retrieve", "--list", "--raw",
+         "--minimum-keys=", f"source=cdse,mission={mission}"],
+        check=True, capture_output=True,
+    )
+
+
+def test_wipe_locked_wipes_the_databases_a_killed_wipe_left_locked(store, tmp_path):
+    lock(tmp_path, "s2a")
+    _, remaining, log = store("false", "--wipe-locked", cap_gb=1)
+    assert remaining == [COLD, WARM, FRESH, UNKNOWN] and f"Would wipe: {COLD}" in log
+    exit_code, remaining, _ = store("true", "--wipe-locked", cap_gb=1)
+    assert exit_code == 0
+    assert remaining == [WARM, FRESH, UNKNOWN]
+
+
+def test_cap_leaves_a_database_being_wiped_and_counts_it(store, tmp_path):
+    lock(tmp_path, "s2a")
+    sizes = database_sizes(tmp_path / "root")
+    cap = sum(sizes.values()) / 0.90
+    expected, left = cap_outcome(sizes, cap)
+    exit_code, remaining, log = store(do_it="true", min_idle_days=7, cap_gb=cap / 1024**3)
+    assert remaining == sorted([COLD, *expected])
+    assert exit_code == (0 if left <= 0.70 * cap else TARGET_OUT_OF_REACH)
+    assert f"Leaving {COLD}" in log
+
+
+def test_a_database_that_cannot_be_wiped_does_not_count_as_freed(store, tmp_path):
+    root = tmp_path / "root"
+    (root / COLD / "folder" / "inner").mkdir(parents=True)
+    cap = sum(database_sizes(root).values()) / 0.90
+    exit_code, remaining, log = store(do_it="true", min_idle_days=7, cap_gb=cap / 1024**3)
+    assert remaining == [COLD, FRESH, UNKNOWN]
+    assert exit_code == (0 if sum(database_sizes(root).values()) <= 0.70 * cap else TARGET_OUT_OF_REACH)
+    assert f"Could not wipe {COLD}" in log
 
 
 ARCHIVE_WITHOUT_FLUSHING = """

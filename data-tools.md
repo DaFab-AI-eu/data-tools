@@ -123,11 +123,12 @@ Retention provides capacity- and usage-driven lifecycle control for the DASI sto
 The workflow:
 
 1. **Store validation**: Confirm that the store root exists
-2. **Threshold check**: Report the store's size; stop when it is at or below `evict_above_percent` of the cap
-3. **Access scan**: Read each database's last read and write times with `fdb-last-access --all --json`
-4. **Selection**: Drop databases accessed within `min_idle_days` (or `min_idle_hours`) and databases with no recorded access, then choose the least recently used (the later of last read and last write), sizing each with `fdb-stats`, until the store is at `evict_to_percent` of the cap
-5. **Dry-run inspection**: Report each selected database, its size, its idle time and the projected store size without modifying anything
-6. **Confirmed deletion**: Wipe the selected databases through DASI only when `--do-it=true` is supplied
+2. **Locked databases**: With `--wipe-locked`, wipe every database that holds an `archive.lock`, `retrieve.lock` or `list.lock`, as a killed wipe leaves them
+3. **Threshold check**: Report the store's size; stop when it is at or below `evict_above_percent` of the cap
+4. **Access scan**: Read each database's last read and write times with `fdb-last-access --all --json`
+5. **Selection**: Drop databases accessed within `min_idle_days` (or `min_idle_hours`) and databases with no recorded access, then choose the least recently used (the later of last read and last write), sizing each by the files in its folder, until the store is at `evict_to_percent` of the cap. A locked database is being wiped by another retention: it is left to it and counted as freed
+6. **Dry-run inspection**: Report each selected database, its size, its idle time and the projected store size without modifying anything
+7. **Confirmed deletion**: Wipe the selected databases through DASI only when `--do-it=true` is supplied. A wipe that fails is logged and counts only what it removed, so retention goes on to the next database; a later run retries it
 
 ```bash
 # Dry run
@@ -140,7 +141,7 @@ python copernicus/retention.py --root=/data/root --config=copernicus/ingest/rete
 python copernicus/retention.py --root=/data/root --clear-all --do-it=true
 ```
 
-`--dasi-config` (default `/tools/copernicus/ingest/dasi.yml`) names the DASI configuration of the store.
+`--dasi-config` (default `/tools/copernicus/ingest/dasi.yml`) names the DASI configuration of the store. `--wipe-locked` is for the run after a retention that was killed: pass it on a worker's first run and after a run that failed.
 
 Exit codes:
 
@@ -152,7 +153,7 @@ Exit codes:
 | 3 | Retention cannot free enough space: every database idle for `min_idle_days` has been wiped (or, in a dry run, would be) and the store is still above `evict_to_percent` of its cap |
 | 75 | The store stays above `refuse_above_percent` of its cap, so writes should wait |
 
-Retention can run beside ingestion and staging: FDB locks a database only while it is wiping it, and every other database stays readable and writable. The wipe removes everything in the database's folder, including files a killed writer left behind without flushing; an ingestion that has archived to that database but not yet flushed fails and is retried. A database left locked by a killed retention is wiped by the next run that evicts. A stage that fails, or finds a product or an asset missing, is a cache miss: ingest the product again, then stage it. With ingestion, staging or retention on more than one node over NFS, the store needs DASI 0.3.4.
+Retention can run beside ingestion and staging: FDB locks a database only while it is wiping it, and every other database stays readable and writable. The wipe removes the database's whole folder, including files an ingestion killed before it flushed left behind; an ingestion that has archived to that database but not yet flushed fails and is retried. A retention killed while wiping leaves that database locked, so archiving into it fails and reads find nothing until a run with `--wipe-locked` wipes it. Retentions that start at the same moment can wipe the same database, or more than needed; the one that finds its files gone logs a warning. `--wipe-locked` also wipes a database locked with `fdb-lock`, and one that another retention is wiping at that moment. A stage that fails, or finds a product or an asset missing, is a cache miss: ingest the product again, then stage it. With ingestion, staging or retention on more than one node over NFS, the store needs DASI 0.3.4.
 
 FDB only allows a database's owner to wipe it, so retention must run as the same user as ingest. FDB updates a timestamp at most once an hour within one process (`FDB_ACCESS_TIMESTAMP_GRANULARITY`), which is immaterial at the scale of `min_idle_days`. In hours it is not: a process that lives longer than an hour records its reads of a database at most hourly, so keep `min_idle_hours` above 1 or lower the granularity.
 
