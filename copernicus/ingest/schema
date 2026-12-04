@@ -2,17 +2,19 @@
 #
 # Each product's STAC document is archived beside its assets as the reserved asset
 # "metadata", so a product's metadata and data share a database and are retained together.
-# Databases are keyed by acquisition month: retention removes whole months, never a tile's history.
+# Databases are keyed by acquisition month, and Sentinel-2's also by tile, so a Sentinel-2 database
+# holds one tile's month: retention removes a few GB at a time, and writers of different tiles never
+# share a database.
 # takedate is typed YearMonth (FDB 5.22+) at the database level, which stores 2025-03-22 as 202503,
 # and kept whole one level down. Default stops the lower level inheriting YearMonth.
 
 # Sentinel-2
 # Example: S2A_MSIL2A_20250322T103741_N0511_R008_T32ULB_20250322T161215  (asset WVP_10m, image/jp2)
-#   dir:  cdse:s2a:sentinel-2-l2a:msil2a:202503
-#   file: 2025-03-22:t32ulb:05.11:103741:20250322t161215:8
+#   dir:  cdse:s2a:sentinel-2-l2a:msil2a:202503:t32ulb
+#   file: 2025-03-22:05.11:103741:20250322t161215:8
 #   key:  wvp_10m:image_jp2
-[ source, mission=s2a/s2b/s2c, collection, level, takedate: YearMonth
-    [ takedate: Default, gridcode, procver, taketime, procdate, orbit
+[ source, mission=s2a/s2b/s2c, collection, level, takedate: YearMonth, gridcode
+    [ takedate: Default, procver, taketime, procdate, orbit
         [ asset_name, mediatype ]]]
 
 # Sentinel-1: ESA products from CDSE and RTC derivatives from the Microsoft Planetary Computer.

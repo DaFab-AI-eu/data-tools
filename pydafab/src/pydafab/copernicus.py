@@ -40,7 +40,7 @@ class CopernicusIngestor(StacIngestor):
 
     def __init__(
         self,
-        stac_catalog: str = "https://stac.dataspace.copernicus.eu/v1",
+        stac_catalog: str = "https://stac.opensearch.dataspace.copernicus.eu/v1/",
         s3_endpoint: str = "https://eodata.dataspace.copernicus.eu",
         verbose: bool = False,
     ) -> None:
