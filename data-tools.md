@@ -36,11 +36,11 @@ The base `StacIngestor` accepts a configurable STAC catalogue; each implementati
 Product metadata and binary assets share one DASI store, defined by `dasi.yml` and `schema`:
 
 ```text
-DASI Store (one database per acquisition month)
+DASI Store (one database per acquisition month, and per tile for Sentinel-2)
     └─→ Product → STAC document (reserved asset "metadata") + selected product assets
 ```
 
-Sentinel product identifiers are parsed into hierarchical archive keys containing source, mission, acquisition, processing, orbit, and spatial attributes, extended with the asset name and media type. The raw STAC document is archived under the reserved asset name `metadata`, so a product's metadata and data always live in the same database. Databases are keyed by acquisition month, so whole-database retention removes whole months rather than a tile's entire history. Every key, including the date, is derived from the product ID. The schema types `takedate` as `YearMonth` at the database level, so FDB stores `2025-03-22` there as `202503`, and keeps the full date one level down; `YearMonth` needs FDB 5.22 or later. Queries name a whole date: `takedate=2025-03` is rejected, so list without `takedate` to see a month.
+Sentinel product identifiers are parsed into hierarchical archive keys containing source, mission, acquisition, processing, orbit, and spatial attributes, extended with the asset name and media type. The raw STAC document is archived under the reserved asset name `metadata`, so a product's metadata and data always live in the same database. `CopernicusKey.database()` names that database: the schema's first level in lowercase, with `takedate` as its month, which is the name DASI gives its folder in the store root. Databases are keyed by acquisition month, and Sentinel-2's also by tile, so a Sentinel-2 database holds one tile's month: whole-database retention removes a few GB at a time, and writers of different tiles never share a database. Every key, including the date, is derived from the product ID. The schema types `takedate` as `YearMonth` at the database level, so FDB stores `2025-03-22` there as `202503`, and keeps the full date one level down; `YearMonth` needs FDB 5.22 or later. Queries name a whole date: `takedate=2025-03` is rejected, so list without `takedate` to see a month.
 
 Every key carries a `collection` (`sentinel-2-l1c`, `sentinel-2-l2a`, `sentinel-1-grd`, `sentinel-1-slc` or `sentinel-1-rtc`), read from the product ID and checked against the STAC item. A derived product can keep the identity of its source: a Sentinel-1 RTC product keeps that of the GRD it was made from, so without the collection the two would share a key and overwrite each other. A DASI `list` that omits `collection` returns every collection; specify it to select one.
 
@@ -111,19 +111,24 @@ Metadata retrieval is mandatory, while asset retrieval is optional and selective
 
 ### 2.4 Retention Operation
 
-Retention provides capacity- and age-driven lifecycle control for the DASI store. Each immediate child of the store root is a self-contained FDB database directory holding every product acquired in one month, and whole directories are the only filesystem-safe unit to remove. The policy is read from `retention.yml`:
+Retention provides capacity- and usage-driven lifecycle control for the DASI store. Each FDB database under the store root holds the products acquired in one month, for Sentinel-2 in one tile, and is the unit retention removes. FDB (from DASI 0.3.3) records when each database was last read and last written: a DASI `retrieve`, as used by staging, counts as a read and archiving as a write, while a `list`, as used by ingest's duplicate checks, counts as neither. The policy is read from `retention.yml`. Every setting is optional, and so is the file: without `cap_gb`, retention does nothing.
 
-- `min_free_percent`: retention acts only when free disk space is below this, and deletes until it is met again
-- `delete_size`: per-run cap on the bytes reclaimed
-- `min_age_days`: databases whose directory mtime is younger than this are never deleted
+- `cap_gb`: optional; keep the store's own size under this cap, measured by adding up the files under its root, so that it also suits a store that shares its file system with other data. Databases with no recorded access count towards the cap but are never wiped, so a store written before DASI 0.3.3 must be cleared or re-archived before it is capped
+- `evict_above_percent`: default 85; retention acts above this share of the cap
+- `evict_to_percent`: default 70; it wipes down to this share. Retention refuses to run unless `0 < evict_to_percent < evict_above_percent <= refuse_above_percent <= 100`
+- `refuse_above_percent`: default 95; retention exits 75 while the store stays above this share after wiping every idle database, so that writers can wait
+- `min_idle_days`: optional, default 30; databases read or written within this many days are never wiped. 0 removes the floor
+- `min_idle_hours`: optional; the same floor in hours, which replaces `min_idle_days` when set, for a store that fills within days
 
 The workflow:
 
 1. **Store validation**: Confirm that the store root exists
-2. **Threshold check**: Report disk usage; stop when free space is already at or above `min_free_percent`
-3. **Selection**: Enumerate database directories, drop any younger than `min_age_days`, and choose the oldest-first (by directory mtime) until the free-space target is met or `delete_size` is reached, whichever comes first
-4. **Dry-run inspection**: Report each selected database and the projected free space without modifying anything
-5. **Confirmed deletion**: Remove the selected directories only when `--do-it=true` is supplied
+2. **Locked databases**: With `--wipe-locked`, wipe every database that holds an `archive.lock`, `retrieve.lock` or `list.lock`, as a killed wipe leaves them
+3. **Threshold check**: Report the store's size; stop when it is at or below `evict_above_percent` of the cap
+4. **Access scan**: Read each database's last read and write times with `fdb-last-access --all --json`
+5. **Selection**: Drop databases accessed within `min_idle_days` (or `min_idle_hours`) and databases with no recorded access, then choose the least recently used (the later of last read and last write), sizing each by the files in its folder, until the store is at `evict_to_percent` of the cap. A locked database is being wiped by another retention: it is left to it and counted as freed
+6. **Dry-run inspection**: Report each selected database, its size, its idle time and the projected store size without modifying anything
+7. **Confirmed deletion**: Wipe the selected databases through DASI only when `--do-it=true` is supplied. A wipe that fails is logged and counts only what it removed, so retention goes on to the next database; a later run retries it
 
 ```bash
 # Dry run
@@ -136,11 +141,21 @@ python copernicus/retention.py --root=/data/root --config=copernicus/ingest/rete
 python copernicus/retention.py --root=/data/root --clear-all --do-it=true
 ```
 
-The store root is preserved, paths outside them are not selected, and symbolic links are removed without traversing their targets.
+`--dasi-config` (default `/tools/copernicus/ingest/dasi.yml`) names the DASI configuration of the store. `--wipe-locked` is for the run after a retention that was killed: pass it on a worker's first run and after a run that failed.
 
-#### Operational Considerations
+Exit codes:
 
-Retention is designed to run as a **blocking scheduled task** — a maintenance window with no ingest or stage activity — rather than inside the archiving flow itself, because it removes database directories directly rather than through FDB. Selection is by directory mtime, which reflects when data was written rather than when it was last needed.
+| Code | Meaning |
+|---|---|
+| 0 | Success. Either no cap is set, or the store was at or below `evict_above_percent` of its cap, or retention wiped it down to `evict_to_percent` |
+| 1 | Retention could not run: the store root or a config file is missing, the cap settings are invalid, or FDB or DASI reported an error |
+| 2 | Invalid command-line arguments |
+| 3 | Retention cannot free enough space: every database idle for `min_idle_days` has been wiped (or, in a dry run, would be) and the store is still above `evict_to_percent` of its cap |
+| 75 | The store stays above `refuse_above_percent` of its cap, so writes should wait |
+
+Retention can run beside ingestion and staging: FDB locks a database only while it is wiping it, and every other database stays readable and writable. The wipe removes the database's whole folder, including files an ingestion killed before it flushed left behind; an ingestion that has archived to that database but not yet flushed fails and is retried. A retention killed while wiping leaves that database locked, so archiving into it fails and reads find nothing until a run with `--wipe-locked` wipes it. Retentions that start at the same moment can wipe the same database, or more than needed; the one that finds its files gone logs a warning. `--wipe-locked` also wipes a database locked with `fdb-lock`, and one that another retention is wiping at that moment. A stage that fails, or finds a product or an asset missing, is a cache miss: ingest the product again, then stage it. With ingestion, staging or retention on more than one node over NFS, the store needs DASI 0.3.4.
+
+FDB only allows a database's owner to wipe it, so retention must run as the same user as ingest. FDB updates a timestamp at most once an hour within one process (`FDB_ACCESS_TIMESTAMP_GRANULARITY`), which is immaterial at the scale of `min_idle_days`. In hours it is not: a process that lives longer than an hour records its reads of a database at most hourly, so keep `min_idle_hours` above 1 or lower the granularity.
 
 ---
 
@@ -150,11 +165,11 @@ Retention is designed to run as a **blocking scheduled task** — a maintenance 
 |------------|----------------|
 | **Catalogue Search** | Collection, datetime, bounding box, cloud cover, and result limits |
 | **Product Lookup** | Exact STAC product ID with optional collection restriction |
-| **Product Archive** | Raw STAC documents and selected assets in one DASI store, keyed by acquisition month |
+| **Product Archive** | Raw STAC documents and selected assets in one DASI store, keyed by acquisition month, and Sentinel-2's also by tile |
 | **Duplicate Handling** | Existing products and requested assets are skipped |
 | **Data Staging** | Metadata and selected assets written to local files |
 | **Sentinel Support** | Sentinel-2 and Sentinel-1 GRD/SLC from Copernicus; Sentinel-1 radiometrically terrain corrected (RTC) from the Planetary Computer |
-| **Storage Lifecycle** | Capacity- and age-based retention, or explicit full-store clearing, with dry-run inspection |
+| **Storage Lifecycle** | Capacity-driven retention of the least recently used databases, or explicit full-store clearing, with dry-run inspection |
 | **Integration Model** | Python API and command-line tools for automated workflows |
 
 ---

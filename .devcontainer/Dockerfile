@@ -1,4 +1,4 @@
-FROM dasi:0.3.2
+FROM ghcr.io/dafab-ai-eu/dasi:0.3.4
 
 USER root
 

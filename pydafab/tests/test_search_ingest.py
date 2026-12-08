@@ -120,6 +120,12 @@ def test_s1_rejects_unsupported_product_type():
         CopernicusKey.from_product_id("CDSE", "S1A_IW_RAW__0SDV_20250610T171650_20250610T171715_059587_0765DA_ABCD")
 
 
+@pytest.mark.parametrize("product_id", ["S1A", "S1A_IW_GRDH", "S1A_IW_GRDH_1SDV"])
+def test_s1_rejects_a_product_id_shorter_than_its_fixed_fields(product_id):
+    with pytest.raises(ValueError):
+        CopernicusKey.from_product_id("CDSE", product_id)
+
+
 @pytest.mark.parametrize(
     "product_id,collection_id",
     [
